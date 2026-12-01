@@ -96,3 +96,16 @@ def provider_key(reference: str) -> str:
     if not token or not token.isascii() or any(character.isspace() for character in token):
         raise HTTPException(422, "The configured provider credential is unavailable.")
     return token
+
+# Internal chat endpoints. The public API, database, and credits remain owned by .NET.
+from chat import PrivateChatRequest, nonstream_chat, stream_chat
+
+
+@app.post("/internal/v1/chat", dependencies=[Depends(require_service_token)])
+def private_chat(request: PrivateChatRequest) -> dict:
+    return nonstream_chat(request)
+
+
+@app.post("/internal/v1/chat/stream", dependencies=[Depends(require_service_token)])
+def private_chat_stream(request: PrivateChatRequest):
+    return stream_chat(request)

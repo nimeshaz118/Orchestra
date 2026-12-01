@@ -24,6 +24,7 @@ using Orchestra.Api.Modules.Domains;
 using Orchestra.Api.Modules.RoutingPolicies;
 using Orchestra.Api.Modules.Providers;
 using Orchestra.Api.Modules.Models;
+using Orchestra.Api.Modules.Conversations;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton(provider =>
@@ -51,6 +52,19 @@ builder.Services.AddScoped<UserPreferenceService>();
 builder.Services.AddScoped<DomainsService>();
 builder.Services.AddScoped<RoutingPoliciesService>();
 builder.Services.AddScoped<ModelsService>();
+builder.Services.AddScoped<ConversationsService>();
+builder.Services.AddScoped<ChatCredits>();
+builder.Services.AddScoped<ChatStreamService>();
+builder.Services.AddHttpClient("private-ai", client =>
+{
+    var endpoint = builder.Configuration["AiChat:BaseUrl"] ?? "http://127.0.0.1:8000/";
+    client.BaseAddress = new Uri(endpoint.EndsWith('/') ? endpoint : endpoint + "/");
+    client.Timeout = Timeout.InfiniteTimeSpan;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    AllowAutoRedirect = false,
+    UseCookies = false
+});
 builder.Services.AddSingleton<CodeService>();
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddScoped<RevokeSessionUseCase>();

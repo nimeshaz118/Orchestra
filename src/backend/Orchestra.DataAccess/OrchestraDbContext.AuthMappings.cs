@@ -21,6 +21,8 @@ public partial class OrchestraDbContext
             .WithMany().HasForeignKey(user => user.RoleCode)
             .OnDelete(DeleteBehavior.ClientSetNull)
             .HasConstraintName("app_user_role_code_fkey");
+
+        ConfigureChat(modelBuilder);
     }
     #pragma warning restore CA1822
 }
