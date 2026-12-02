@@ -19,7 +19,8 @@ For an upgrade from the earlier dedicated-table implementation, stop the API bef
 13. [`008_routing_policy_read_shape.sql`](migrations/008_routing_policy_read_shape.sql) aligns all routing-policy procedure result columns with the API reader, including `is_active`.
 14. [`009_routing_policy_uniqueness_and_reads.sql`](migrations/009_routing_policy_uniqueness_and_reads.sql) archives older duplicate active definitions (with system audit records), prevents new duplicates, and refreshes the department-list and soft-delete procedures.
 15. [`010_routing_policy_delete_feedback.sql`](migrations/010_routing_policy_delete_feedback.sql) makes the soft-delete procedure distinguish successful deletion, an already-deleted policy, and a missing policy.
-16. [`011_credit_summary.sql`](migrations/011_credit_summary.sql) installs the authenticated user's credit summary read procedure.
+16. [`011_conversation_chat.sql`](migrations/011_conversation_chat.sql) adds conversation messages and chat request tracking.
+17. [`012_notification_dismissal_and_ai_cancellation.sql`](migrations/012_notification_dismissal_and_ai_cancellation.sql) adds notification dismissal and AI request cancellation tracking, and installs the user-scoped notification inbox read procedure.
 
 For an existing database with the superseded draft table and procedures, run `005_platform_setting_apply_flag.sql` to remove them; any rows still in the draft table are discarded, while platform setting rows are preserved. Docker Compose runs the current setup scripts when it initializes an empty volume. For an existing database or Docker volume, apply missing scripts in order using pgAdmin or `psql` before starting the updated API. If you already ran the one-off SQL to remove drafts and add `is_applied`, still apply this migration: it safely repeats those schema steps and also updates the stored procedures. Existing settings remain applied; newly created settings default to unapplied.
 
@@ -40,3 +41,5 @@ The public and privileged department reads, admin domain list, current profile a
 `GET /api/v1/credits/summary` calls `ai_orchestration.api_get_credit_summary` to return the authenticated user's department quota, account balances, current-period consumption, reset time, and threshold state.
 
 `GET /api/v1/super-admin/feature-flags` calls `ai_orchestration.api_list_feature_flags`. Configure flags in `ai_orchestration.platform_setting` with a `feature_flag.<key>` key, a JSON boolean `setting_value`, and `is_sensitive = FALSE`. The procedure returns the short key, enabled state, description, and last update timestamp in key order. A database with no matching settings returns `[]`.
+
+`GET /api/v1/notifications` calls `ai_orchestration.api_list_notifications` and returns only the authenticated user's notifications that have not been dismissed, newest first.

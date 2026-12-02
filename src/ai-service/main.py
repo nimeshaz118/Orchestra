@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
+from uuid import UUID
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -96,3 +97,28 @@ def provider_key(reference: str) -> str:
     if not token or not token.isascii() or any(character.isspace() for character in token):
         raise HTTPException(422, "The configured provider credential is unavailable.")
     return token
+
+# Internal chat endpoints. The public API, database, and credits remain owned by .NET.
+from chat import PrivateChatRequest, cancel_generation, nonstream_chat, stream_chat
+
+
+@app.post("/internal/v1/chat", dependencies=[Depends(require_service_token)])
+def private_chat(request: PrivateChatRequest) -> dict:
+    return nonstream_chat(request)
+
+
+@app.post("/internal/v1/chat/stream", dependencies=[Depends(require_service_token)])
+def private_chat_stream(request: PrivateChatRequest):
+    return stream_chat(request)
+
+
+class PrivateCancelRequest(BaseModel):
+    reason: Literal["user_cancelled", "client_disconnected", "timeout", "administrative"]
+
+
+@app.post("/internal/v1/requests/{request_id}/cancel", dependencies=[Depends(require_service_token)])
+def private_cancel(request_id: UUID, request: PrivateCancelRequest,
+                   x_correlation_id: Annotated[UUID, Header(alias="X-Correlation-Id")]) -> dict:
+    # The correlation ID and reason are part of the trusted internal contract.
+    _ = request.reason, x_correlation_id
+    return cancel_generation(str(request_id))

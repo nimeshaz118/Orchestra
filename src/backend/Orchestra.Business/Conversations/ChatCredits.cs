@@ -1,0 +1,207 @@
+using Microsoft.EntityFrameworkCore;
+using Orchestra.Api.Common;
+using Orchestra.Api.Data;
+using Orchestra.Api.Models.Entities;
+
+namespace Orchestra.Api.Modules.Conversations;
+
+public sealed class ChatCredits(OrchestraDbContext db)
+{
+    public static decimal Cost(int input, int output, ModelPricing price) =>
+        (input * price.InputCostPerMillionTokens +
+         output * price.OutputCostPerMillionTokens) / 1_000_000m;
+
+    public static decimal Credits(decimal usd, decimal creditsPerUsd) =>
+        decimal.Ceiling(usd * creditsPerUsd * 100_000_000m) / 100_000_000m;
+
+    public async Task<CreditAccount?> FindAccountAsync(Guid? departmentId, CancellationToken ct) =>
+        await db.CreditAccounts.Where(x =>
+            x.ScopeType == "ORGANIZATION" ||
+            (departmentId.HasValue && x.ScopeType == "DEPARTMENT" &&
+             x.DepartmentId == departmentId))
+            .OrderByDescending(x => x.ScopeType == "DEPARTMENT")
+            .FirstOrDefaultAsync(ct);
+
+    public async Task LockAccountAsync(Guid id, CancellationToken ct)
+    {
+        // Call inside a transaction. Serializes all balance changes to this account.
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM ai_orchestration.credit_account WHERE credit_account_id = {id} FOR UPDATE", ct);
+    }
+
+    private void AddLedger(CreditAccount account, AiRequest request, Guid userId,
+        string type, decimal amount, decimal availableDelta, decimal reservedDelta)
+    {
+        if (amount <= 0) return; // credit_ledger_entry.amount has CHECK (amount > 0).
+        db.CreditLedgerEntries.Add(new CreditLedgerEntry
+        {
+            LedgerEntryId = Guid.NewGuid(), CreditAccountId = account.CreditAccountId,
+            RequestId = request.RequestId, ReservationId = request.RequestId,
+            EntryType = type, Amount = amount, AvailableDelta = availableDelta,
+            ReservedDelta = reservedDelta,
+            AvailableBalanceAfter = account.AvailableCredits,
+            ReservedBalanceAfter = account.ReservedCredits,
+            IdempotencyKey = request.RequestId + ":" + type.ToLowerInvariant(),
+            CorrelationId = request.CorrelationId, PerformedByUserId = userId,
+            CreatedAt = DateTime.UtcNow
+        });
+    }
+
+    public void Reserve(CreditAccount account, AiRequest request, decimal amount, Guid userId)
+    {
+        if (account.AvailableCredits < amount)
+            throw new ApiException(422, "INSUFFICIENT_CREDITS", "Insufficient available credits.");
+        account.AvailableCredits -= amount;
+        account.ReservedCredits += amount;
+        account.Version++;
+        AddLedger(account, request, userId, "RESERVE", amount, -amount, amount);
+    }
+
+    // Called only when Python has confirmed that no provider request was sent.
+    public async Task<decimal> CancelBeforeProviderAsync(Guid requestId,
+        bool confirmedNoProvider, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
+        var request = await db.AiRequests.SingleAsync(x => x.RequestId == requestId, ct);
+        if (request.Status == "CANCELLED")
+            return 0;
+        if (request.Status is not ("QUEUED" or "PROCESSING"))
+            return 0;
+        if (request.Status == "PROCESSING" && !confirmedNoProvider)
+            return 0;
+
+        var released = request.ChatReservedCredits;
+        if (released > 0)
+        {
+            if (request.ChatCreditAccountId is not Guid accountId)
+                throw new InvalidOperationException("The reservation has no credit account.");
+            await LockAccountAsync(accountId, ct);
+            var account = await db.CreditAccounts.SingleAsync(x => x.CreditAccountId == accountId, ct);
+            account.ReservedCredits -= released;
+            account.AvailableCredits += released;
+            account.Version++;
+            var owner = await db.Conversations.AsNoTracking()
+                .Where(x => x.ConversationId == request.ConversationId)
+                .Select(x => x.UserId).SingleAsync(ct);
+            AddLedger(account, request, owner, "RELEASE", released, released, -released);
+        }
+        request.CancellationRequestedAt ??= DateTime.UtcNow;
+        request.Status = "CANCELLED";
+        request.CompletedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return released;
+    }
+
+    public async Task<(Guid? MessageId, decimal Charged, decimal Released, bool Cancelled)> SettleAsync(Guid requestId,
+        int input, int output, string text, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
+        var request = await db.AiRequests.SingleAsync(x => x.RequestId == requestId, ct);
+        if (request.Status != "PROCESSING" || input < 0 || output < 0 ||
+            request.SelectedModelId is null ||
+            request.ChatCreditAccountId is not Guid accountId ||
+            request.ChatPricingId is not Guid priceId)
+            throw new InvalidOperationException("Request cannot be settled.");
+
+        await LockAccountAsync(accountId, ct);
+        var account = await db.CreditAccounts.SingleAsync(x => x.CreditAccountId == accountId, ct);
+        var price = await db.ModelPricings.AsNoTracking()
+            .SingleAsync(x => x.PricingId == priceId, ct);
+        var userId = await db.Conversations.AsNoTracking()
+            .Where(x => x.ConversationId == request.ConversationId)
+            .Select(x => x.UserId).SingleAsync(ct);
+        var usd = Cost(input, output, price);
+        var charged = Credits(usd, request.ChatCreditsPerUsd);
+        var reserved = request.ChatReservedCredits;
+        if (charged > reserved)
+            throw new InvalidOperationException("Usage exceeds reservation.");
+
+        var now = DateTime.UtcNow;
+        if (charged > 0)
+        {
+            account.ReservedCredits -= charged;
+            AddLedger(account, request, userId, "CONSUME", charged, 0, -charged);
+        }
+        var refund = reserved - charged;
+        if (refund > 0)
+        {
+            account.ReservedCredits -= refund;
+            account.AvailableCredits += refund;
+            AddLedger(account, request, userId, "RELEASE", refund, refund, -refund);
+        }
+        account.Version++;
+        var cancelled = request.CancellationRequestedAt is not null;
+        request.Status = cancelled ? "CANCELLED" : "COMPLETED";
+        request.CompletedAt = now;
+        Guid? messageId = null;
+        if (!cancelled || text.Length > 0)
+        {
+            messageId = Guid.NewGuid();
+            db.ConversationMessages.Add(new ConversationMessage
+            {
+                MessageId = messageId.Value, ConversationId = request.ConversationId,
+                RequestId = requestId, ModelId = request.SelectedModelId,
+                Role = "ASSISTANT", Content = text,
+                Status = cancelled ? "CANCELLED" : "COMPLETED", CreatedAt = now
+            });
+        }
+        db.AiResponses.Add(new AiResponse
+        {
+            ResponseId = Guid.NewGuid(), RequestId = requestId,
+            ResponseText = text, FinishReason = cancelled ? "cancelled" : "stop", CreatedAt = now
+        });
+        db.UsageRecords.Add(new UsageRecord
+        {
+            UsageId = Guid.NewGuid(), RequestId = requestId, PricingId = priceId,
+            InputTokens = input, OutputTokens = output,
+            MonetaryCost = decimal.Round(usd, 10, MidpointRounding.AwayFromZero),
+            CreditsConsumed = charged, IsEstimated = false,
+            SettlementStatus = "SETTLED", RecordedAt = now, SettledAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return (messageId, charged, refund, cancelled);
+    }
+
+    public async Task<bool> MarkForReconciliationAsync(Guid requestId, string partial,
+        CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
+        var request = await db.AiRequests.SingleOrDefaultAsync(x => x.RequestId == requestId, ct);
+        if (request is null || request.Status != "PROCESSING")
+            return false;
+        request.Status = "RECONCILIATION_REQUIRED";
+        request.FailureCode = "PROVIDER_USAGE_UNKNOWN";
+        request.FailureMessage = "Confirm provider usage before releasing the reservation.";
+        request.CompletedAt = DateTime.UtcNow;
+        if (partial.Length > 0)
+        {
+            db.AiResponses.Add(new AiResponse
+            {
+                ResponseId = Guid.NewGuid(), RequestId = requestId, ResponseText = partial,
+                FinishReason = "error", CreatedAt = DateTime.UtcNow
+            });
+            db.ConversationMessages.Add(new ConversationMessage
+            {
+                MessageId = Guid.NewGuid(), ConversationId = request.ConversationId,
+                RequestId = requestId, ModelId = request.SelectedModelId,
+                Role = "ASSISTANT", Content = partial,
+                Status = request.CancellationRequestedAt is null ? "FAILED" : "CANCELLED",
+                CreatedAt = DateTime.UtcNow
+            });
+        }
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return partial.Length > 0;
+    }
+}
