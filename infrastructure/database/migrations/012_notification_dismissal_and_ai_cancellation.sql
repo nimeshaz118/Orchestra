@@ -22,4 +22,25 @@ ALTER TABLE ai_orchestration.ai_request
         CHECK (cancellation_requested_at IS NULL
                OR cancellation_requested_at >= requested_at);
 
+CREATE OR REPLACE PROCEDURE ai_orchestration.api_list_notifications(
+    IN p_user_id UUID,
+    IN p_rows REFCURSOR
+)
+LANGUAGE plpgsql AS $$
+BEGIN
+    OPEN p_rows FOR
+        SELECT notification_id,
+               notification_type,
+               title,
+               message,
+               data::TEXT,
+               read_at,
+               created_at
+        FROM ai_orchestration.notification
+        WHERE user_id = p_user_id
+          AND dismissed_at IS NULL
+        ORDER BY created_at DESC, notification_id DESC;
+END;
+$$;
+
 COMMIT;

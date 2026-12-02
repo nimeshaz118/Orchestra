@@ -4,7 +4,7 @@ The SQL migration is `infrastructure/database/migrations/011_conversation_chat.s
 
 Backend ownership follows the split projects: `Orchestra.Api` contains controllers and the HTTP/SSE response writer; `Orchestra.Business` contains conversation, notification, request, chat execution, and credit services plus their contracts; `Orchestra.DataAccess` owns the EF Core context and mappings; `Orchestra.Entities` owns the persisted models. Business services use the shared DbContext, consistent with the branch's other modules. The Python service still owns provider connections and cancellation of an active provider stream.
 
-Next apply `infrastructure/database/migrations/012_notification_dismissal_and_ai_cancellation.sql` once. It adds `notification.dismissed_at` and `ai_request.cancellation_requested_at`; it does not recreate existing tables or remove notification data. The new EF properties are mapped manually.
+Next apply `infrastructure/database/migrations/012_notification_dismissal_and_ai_cancellation.sql` once. It adds `notification.dismissed_at` and `ai_request.cancellation_requested_at`, and installs `api_list_notifications`; it does not recreate existing tables or remove notification data. The new EF properties are mapped manually.
 
 ## Local configuration
 
@@ -23,7 +23,7 @@ Set the **same** `ORCHESTRA_AI_SERVICE_TOKEN` in `src/ai-service/.env` and add a
 
 Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/v1/requests/{requestId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
 
-The notification teammate implementing `GET /api/v1/notifications` must exclude rows where `dismissed_at IS NOT NULL`. Their notification creation code should continue storing optional structured `data` as JSONB; these endpoints only change the read and dismissal fields.
+`GET /api/v1/notifications` excludes rows where `dismissed_at IS NOT NULL` and returns only the signed-in user's inbox. Notification creation should continue storing optional structured `data` as JSONB; the inbox and dismissal endpoints only read or change notification visibility fields.
 
 ## Start both services
 

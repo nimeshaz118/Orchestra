@@ -12,6 +12,10 @@ public sealed class NotificationsController(NotificationsService notifications) 
 {
     private Guid UserId() => Guid.Parse(User.FindFirstValue(JwtRegisteredClaimNames.Sub)!);
 
+    [HttpGet]
+    public async Task<IActionResult> List(CancellationToken ct) =>
+        Ok(await notifications.ListAsync(UserId(), ct));
+
     [HttpGet("unread-count")]
     public async Task<IActionResult> UnreadCount(CancellationToken ct) =>
         Ok(await notifications.UnreadCountAsync(UserId(), ct));

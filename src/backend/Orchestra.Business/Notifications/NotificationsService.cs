@@ -1,11 +1,30 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
+using Orchestra.Api.Models.Entities;
 
 namespace Orchestra.Api.Modules.Notifications;
 
 public sealed class NotificationsService(OrchestraDbContext db)
 {
+    public async Task<List<NotificationDto>> ListAsync(Guid userId, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+            return await db.ReadProcedureAsync(
+                "CALL ai_orchestration.api_list_notifications($1, 'api_rows')",
+                ReadNotification, ct, userId);
+
+        var notifications = await db.Notifications.AsNoTracking()
+            .Where(x => x.UserId == userId && x.DismissedAt == null)
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.NotificationId)
+            .ToListAsync(ct);
+
+        return notifications.Select(MapNotification).ToList();
+    }
+
     public async Task<NotificationReadDto> ReadAsync(Guid userId, Guid notificationId, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
@@ -52,4 +71,24 @@ public sealed class NotificationsService(OrchestraDbContext db)
                 x.UserId == userId && x.NotificationId == notificationId, ct))
             throw new ApiException(404, "NOTIFICATION_NOT_FOUND", "Notification not found.");
     }
+
+    private static NotificationDto ReadNotification(NpgsqlDataReader row) =>
+        new(
+            row.GetGuid(0),
+            row.GetString(1),
+            row.GetString(2),
+            row.GetString(3),
+            JsonDocument.Parse(row.GetString(4)).RootElement.Clone(),
+            row.IsDBNull(5) ? null : row.GetDateTime(5),
+            row.GetDateTime(6));
+
+    private static NotificationDto MapNotification(Notification notification) =>
+        new(
+            notification.NotificationId,
+            notification.NotificationType,
+            notification.Title,
+            notification.Message,
+            JsonDocument.Parse(notification.Data).RootElement.Clone(),
+            notification.ReadAt,
+            notification.CreatedAt);
 }
