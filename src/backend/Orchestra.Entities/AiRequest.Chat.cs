@@ -7,4 +7,5 @@ public partial class AiRequest
     public Guid? ChatPricingId { get; set; }
     public decimal ChatReservedCredits { get; set; }
     public decimal ChatCreditsPerUsd { get; set; }
+    public DateTime? CancellationRequestedAt { get; set; }
 }

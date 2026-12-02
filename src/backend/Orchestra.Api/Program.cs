@@ -25,6 +25,8 @@ using Orchestra.Api.Modules.RoutingPolicies;
 using Orchestra.Api.Modules.Providers;
 using Orchestra.Api.Modules.Models;
 using Orchestra.Api.Modules.Conversations;
+using Orchestra.Api.Modules.Notifications;
+using Orchestra.Api.Modules.AiRequests;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton(provider =>
@@ -55,6 +57,8 @@ builder.Services.AddScoped<ModelsService>();
 builder.Services.AddScoped<ConversationsService>();
 builder.Services.AddScoped<ChatCredits>();
 builder.Services.AddScoped<ChatStreamService>();
+builder.Services.AddScoped<NotificationsService>();
+builder.Services.AddScoped<AiRequestsService>();
 builder.Services.AddHttpClient("private-ai", client =>
 {
     var endpoint = builder.Configuration["AiChat:BaseUrl"] ?? "http://127.0.0.1:8000/";

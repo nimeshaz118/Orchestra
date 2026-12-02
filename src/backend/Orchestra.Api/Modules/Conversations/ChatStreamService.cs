@@ -156,6 +156,20 @@ public sealed class ChatStreamService(OrchestraDbContext db, ChatCredits credits
                 await ReplayAsync(chat, response, disconnected);
                 return;
             }
+            if (await db.AiRequests.AsNoTracking().AnyAsync(x =>
+                    x.RequestId == chat.RequestId && x.CancellationRequestedAt != null,
+                    CancellationToken.None))
+            {
+                var released = await credits.CancelBeforeProviderAsync(chat.RequestId,
+                    confirmedNoProvider: true, ct: CancellationToken.None);
+                await EventAsync(response, "cancelled", new
+                {
+                    usage = new { inputTokens = 0, outputTokens = 0 },
+                    creditsSettled = 0,
+                    creditsReleased = released
+                }, disconnected);
+                return;
+            }
             using var client = clients.CreateClient("private-ai");
             using var message = new HttpRequestMessage(HttpMethod.Post, "internal/v1/chat/stream");
             message.Headers.Authorization = new AuthenticationHeaderValue(
@@ -173,6 +187,8 @@ public sealed class ChatStreamService(OrchestraDbContext db, ChatCredits credits
             using var reader = new StreamReader(stream);
             string? eventName = null;
             var completed = false;
+            var cancelledByProvider = false;
+            var providerNeverStarted = false;
             while (!reader.EndOfStream)
             {
                 var line = await reader.ReadLineAsync(disconnected);
@@ -201,20 +217,45 @@ public sealed class ChatStreamService(OrchestraDbContext db, ChatCredits credits
                     case "completed":
                         completed = true;
                         break;
+                    case "cancelled":
+                        cancelledByProvider = true;
+                        completed = true;
+                        providerNeverStarted = data.TryGetProperty("providerStarted", out var started) &&
+                            started.ValueKind == JsonValueKind.False;
+                        if (data.TryGetProperty("usage", out var reported) &&
+                            reported.ValueKind == JsonValueKind.Object)
+                        {
+                            input = reported.GetProperty("inputTokens").GetInt32();
+                            output = reported.GetProperty("outputTokens").GetInt32();
+                        }
+                        break;
                     case "error":
                         throw new InvalidOperationException("Provider streaming error.");
                 }
                 if (completed) break;
             }
+            if (cancelledByProvider && providerNeverStarted)
+            {
+                var released = await credits.CancelBeforeProviderAsync(chat.RequestId,
+                    confirmedNoProvider: true, ct: CancellationToken.None);
+                await EventAsync(response, "cancelled", new
+                {
+                    usage = new { inputTokens = 0, outputTokens = 0 },
+                    creditsSettled = 0,
+                    creditsReleased = released
+                }, disconnected);
+                return;
+            }
             if (!completed || input is null || output is null || input < 0 || output < 0)
                 throw new InvalidOperationException("Provider usage is unknown.");
             var settled = await credits.SettleAsync(chat.RequestId, input.Value,
                 output.Value, answer.ToString(), CancellationToken.None);
-            await EventAsync(response, "completed", new
+            await EventAsync(response, cancelledByProvider || settled.Cancelled ? "cancelled" : "completed", new
             {
                 assistantMessageId = settled.MessageId,
                 usage = new { inputTokens = input, outputTokens = output },
-                creditsSettled = settled.Charged
+                creditsSettled = settled.Charged,
+                creditsReleased = settled.Released
             }, disconnected);
         }
         catch (Exception error)
@@ -238,12 +279,26 @@ public sealed class ChatStreamService(OrchestraDbContext db, ChatCredits credits
                 return;
             }
             if (!disconnected.IsCancellationRequested)
+            {
+                var state = await db.AiRequests.AsNoTracking().Where(x => x.RequestId == chat.RequestId)
+                    .Select(x => x.Status).SingleAsync(CancellationToken.None);
+                if (state == "CANCELLED")
+                {
+                    await EventAsync(response, "cancelled", new
+                    {
+                        usage = new { inputTokens = 0, outputTokens = 0 },
+                        creditsSettled = 0,
+                        partialOutputSaved = false
+                    }, CancellationToken.None);
+                    return;
+                }
                 await EventAsync(response, "error", new
                 {
                     code = "PROVIDER_USAGE_UNKNOWN",
                     message = "The request needs usage reconciliation.",
                     partialOutputSaved = saved
                 }, CancellationToken.None);
+            }
         }
     }
 
@@ -251,6 +306,24 @@ public sealed class ChatStreamService(OrchestraDbContext db, ChatCredits credits
     {
         var request = await db.AiRequests.AsNoTracking()
             .SingleAsync(x => x.RequestId == chat.RequestId, ct);
+        if (request.Status == "CANCELLED")
+        {
+            var saved = await db.ConversationMessages.AsNoTracking().Where(x =>
+                    x.RequestId == chat.RequestId && x.Role == "ASSISTANT")
+                .Select(x => new { x.MessageId, x.Content }).SingleOrDefaultAsync(ct);
+            if (saved is not null)
+                await EventAsync(response, "token", new { text = saved.Content }, ct);
+            var usage = await db.UsageRecords.AsNoTracking().Where(x => x.RequestId == chat.RequestId)
+                .Select(x => new { x.InputTokens, x.OutputTokens, x.CreditsConsumed })
+                .SingleOrDefaultAsync(ct);
+            await EventAsync(response, "cancelled", new
+            {
+                assistantMessageId = saved?.MessageId,
+                usage = new { inputTokens = usage?.InputTokens ?? 0, outputTokens = usage?.OutputTokens ?? 0 },
+                creditsSettled = usage?.CreditsConsumed ?? 0
+            }, ct);
+            return;
+        }
         if (request.Status != "COMPLETED")
         {
             await EventAsync(response, "error", new

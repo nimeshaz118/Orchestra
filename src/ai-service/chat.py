@@ -1,6 +1,9 @@
 """Private chat proxy. Provider credentials stay inside the AI service."""
 import json
+import socket
+import threading
 from http.client import HTTPException as HttpClientError
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -11,6 +14,76 @@ from pydantic import BaseModel, Field
 from provider_models import ProviderEndpoint, ProviderError, PublicHTTPSConnection
 
 MAX_PROVIDER_LINE = 256_000
+PENDING_TTL_SECONDS = 120
+_registry_lock = threading.Lock()
+_active: dict[str, "ActiveGeneration"] = {}
+_pending: dict[str, float] = {}
+
+
+class ActiveGeneration:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.connection: PublicHTTPSConnection | None = None
+        self.provider_started = False
+        self.partial = ""
+        self.usage: dict | None = None
+        self.completed = False
+
+
+def _prune_pending() -> None:
+    cutoff = monotonic() - PENDING_TTL_SECONDS
+    for request_id, created in list(_pending.items()):
+        if created < cutoff:
+            del _pending[request_id]
+    # Bound memory if many authenticated cancels arrive for unknown IDs.
+    while len(_pending) > 1024:
+        del _pending[next(iter(_pending))]
+
+
+def cancel_generation(request_id: str) -> dict:
+    with _registry_lock:
+        _prune_pending()
+        generation = _active.get(request_id)
+        if generation is None:
+            _pending[request_id] = monotonic()
+            return {"requestId": request_id, "state": "not_found",
+                    "providerCancellationSupported": False,
+                    "providerStarted": None, "partialOutput": None, "usage": None}
+
+    with generation.lock:
+        if generation.completed:
+            state = "completed"
+        else:
+            generation.cancelled.set()
+            state = "cancellation_requested" if generation.provider_started else "cancelled"
+        connection = generation.connection
+        result = {"requestId": request_id, "state": state,
+                  "providerCancellationSupported": False,
+                  "providerStarted": generation.provider_started,
+                  "partialOutput": generation.partial or None,
+                  "usage": generation.usage}
+
+    # The provider may still bill; shutting down our socket is best effort.
+    if state != "completed" and connection is not None:
+        try:
+            if connection.sock is not None:
+                connection.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    return result
+
+
+def _register_generation(request_id: str) -> ActiveGeneration:
+    with _registry_lock:
+        _prune_pending()
+        if request_id in _active:
+            raise ProviderError(409, "Duplicate request ID.")
+        generation = ActiveGeneration()
+        if _pending.pop(request_id, None) is not None:
+            generation.cancelled.set()
+        _active[request_id] = generation
+        return generation
 
 
 class ChatInputMessage(BaseModel):
@@ -104,9 +177,21 @@ def stream_chat(request: PrivateChatRequest) -> StreamingResponse:
     address = endpoint.address
 
     def generator():
-        connection = PublicHTTPSConnection(address.hostname, address.port,
-                                           timeout=endpoint.timeout_seconds)
+        generation = None
+        connection = None
         try:
+            generation = _register_generation(request.request_id)
+            connection = PublicHTTPSConnection(address.hostname, address.port,
+                                               timeout=endpoint.timeout_seconds)
+            with generation.lock:
+                generation.connection = connection
+                cancelled_before_send = generation.cancelled.is_set()
+                if not cancelled_before_send:
+                    generation.provider_started = True
+            if cancelled_before_send:
+                yield event("cancelled", {"usage": {"inputTokens": 0, "outputTokens": 0},
+                                          "partialOutput": "", "providerStarted": False})
+                return
             headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
             if endpoint.api_key is not None:
                 headers["Authorization"] = f"Bearer {endpoint.api_key}"
@@ -118,6 +203,8 @@ def stream_chat(request: PrivateChatRequest) -> StreamingResponse:
             usage = None
             finished = False
             while True:
+                if generation.cancelled.is_set():
+                    break
                 raw = response.readline(MAX_PROVIDER_LINE + 1)
                 if not raw:
                     break
@@ -131,24 +218,49 @@ def stream_chat(request: PrivateChatRequest) -> StreamingResponse:
                     finished = True
                     break
                 data = json.loads(body)
-                if data.get("usage") is not None:
-                    usage = usage_from(data)
-                    yield event("usage", usage)
                 choices = data.get("choices") or []
+                # Only the provider's final usage chunk (no choices) is a
+                # trustworthy amount for billing an interrupted generation.
+                if data.get("usage") is not None and not choices:
+                    usage = usage_from(data)
+                    with generation.lock:
+                        generation.usage = usage
+                    yield event("usage", usage)
                 if choices:
                     delta = choices[0].get("delta") or {}
                     token = delta.get("content")
                     if isinstance(token, str) and token:
+                        with generation.lock:
+                            if len(generation.partial) + len(token) > 200_000:
+                                raise ProviderError(502, "Provider reply is too long.")
+                            generation.partial += token
                         yield event("token", {"text": token})
+            if generation.cancelled.is_set():
+                yield event("cancelled", {"usage": generation.usage,
+                                          "partialOutput": generation.partial,
+                                          "providerStarted": generation.provider_started})
+                return
             if not finished or usage is None:
                 raise ProviderError(502, "Provider did not finish with usage.")
+            with generation.lock:
+                generation.completed = True
             yield event("completed", {"requestId": request.request_id})
         except (ProviderError, OSError, TimeoutError, HttpClientError, ValueError, UnicodeError):
-            # The ASP.NET service keeps the reservation for reconciliation.
-            yield event("error", {"code": "PROVIDER_FAILURE",
-                                  "message": "Provider reply could not be completed."})
+            if generation is not None and generation.cancelled.is_set():
+                yield event("cancelled", {"usage": generation.usage,
+                                          "partialOutput": generation.partial,
+                                          "providerStarted": generation.provider_started})
+            else:
+                # ASP.NET retains the reservation when billing is uncertain.
+                yield event("error", {"code": "PROVIDER_FAILURE",
+                                      "message": "Provider reply could not be completed."})
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
+            if generation is not None:
+                with _registry_lock:
+                    if _active.get(request.request_id) is generation:
+                        del _active[request.request_id]
 
     return StreamingResponse(generator(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
