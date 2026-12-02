@@ -1,0 +1,6 @@
+@baseUrl = https://localhost:7235/api/v1/credits
+@token = YOUR_USER_ACCESS_TOKEN
+
+### Get the authenticated user's credit summary
+GET {{baseUrl}}/summary
+Authorization: Bearer {{token}}
