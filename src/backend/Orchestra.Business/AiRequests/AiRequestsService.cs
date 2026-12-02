@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
 using Orchestra.Api.Models.Entities;
@@ -8,16 +9,8 @@ using Orchestra.Api.Modules.Conversations;
 
 namespace Orchestra.Api.Modules.AiRequests;
 
-public sealed record AiRequestDto(Guid RequestId, Guid ConversationId, string State,
-    DateTime? StartedAt, DateTime? CompletedAt, Guid? AssistantMessageId, string? SafeErrorCode);
-
-public sealed record CancelAiRequestDto(Guid RequestId, string State, bool PartialOutputSaved,
-    decimal CreditsReleased, decimal CreditsSettled);
-
-public sealed record InternalCancelDto(string State, bool? ProviderStarted);
-
 public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits,
-    IHttpClientFactory clients, IConfiguration configuration)
+    HttpClient client, IConfiguration configuration)
 {
     private async Task<AiRequest> OwnedAsync(Guid userId, Guid requestId, CancellationToken ct) =>
         await (from request in db.AiRequests.AsNoTracking()
@@ -91,7 +84,6 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
 
         try
         {
-            using var client = clients.CreateClient("private-ai");
             using var message = new HttpRequestMessage(HttpMethod.Post,
                 $"internal/v1/requests/{requestId}/cancel");
             message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);

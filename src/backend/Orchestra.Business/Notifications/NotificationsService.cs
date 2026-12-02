@@ -4,10 +4,6 @@ using Orchestra.Api.Data;
 
 namespace Orchestra.Api.Modules.Notifications;
 
-public sealed record NotificationReadDto(Guid NotificationId, bool IsRead, DateTime ReadAt);
-public sealed record ReadAllNotificationsDto(int UpdatedCount, DateTime ReadAt);
-public sealed record UnreadNotificationsDto(int UnreadCount);
-
 public sealed class NotificationsService(OrchestraDbContext db)
 {
     public async Task<NotificationReadDto> ReadAsync(Guid userId, Guid notificationId, CancellationToken ct)

@@ -2,6 +2,8 @@
 
 The SQL migration is `infrastructure/database/migrations/011_conversation_chat.sql`. Apply it once after migrations 001–010. Conversation message entities and EF mappings are maintained manually; do not scaffold for this change.
 
+Backend ownership follows the split projects: `Orchestra.Api` contains controllers and the HTTP/SSE response writer; `Orchestra.Business` contains conversation, notification, request, chat execution, and credit services plus their contracts; `Orchestra.DataAccess` owns the EF Core context and mappings; `Orchestra.Entities` owns the persisted models. Business services use the shared DbContext, consistent with the branch's other modules. The Python service still owns provider connections and cancellation of an active provider stream.
+
 Next apply `infrastructure/database/migrations/012_notification_dismissal_and_ai_cancellation.sql` once. It adds `notification.dismissed_at` and `ai_request.cancellation_requested_at`; it does not recreate existing tables or remove notification data. The new EF properties are mapped manually.
 
 ## Local configuration

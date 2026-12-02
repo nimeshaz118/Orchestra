@@ -10,7 +10,7 @@ namespace Orchestra.Api.Modules.Conversations;
 [Authorize]
 [Route("api/v1/conversations")]
 public sealed class ConversationsController(ConversationsService conversations,
-    ChatStreamService chat) : ControllerBase
+    ChatPreparationService preparation, ChatStreamService chat) : ControllerBase
 {
     private Guid UserId() => Guid.Parse(User.FindFirstValue(JwtRegisteredClaimNames.Sub)!);
 
@@ -56,7 +56,7 @@ public sealed class ConversationsController(ConversationsService conversations,
     public async Task SendMessage(Guid conversationId, [FromBody] SendMessageRequest request,
         [FromHeader(Name = "Idempotency-Key")] string? key, CancellationToken ct)
     {
-        var prepared = await chat.PrepareAsync(UserId(), conversationId, request.Content, key, ct);
+        var prepared = await preparation.PrepareAsync(UserId(), conversationId, request.Content, key, ct);
         await chat.StreamAsync(prepared, Response, HttpContext.RequestAborted);
     }
 }

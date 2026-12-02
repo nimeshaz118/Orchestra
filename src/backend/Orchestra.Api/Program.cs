@@ -56,9 +56,10 @@ builder.Services.AddScoped<RoutingPoliciesService>();
 builder.Services.AddScoped<ModelsService>();
 builder.Services.AddScoped<ConversationsService>();
 builder.Services.AddScoped<ChatCredits>();
+builder.Services.AddScoped<ChatPreparationService>();
+builder.Services.AddScoped<ChatRequestStateService>();
 builder.Services.AddScoped<ChatStreamService>();
 builder.Services.AddScoped<NotificationsService>();
-builder.Services.AddScoped<AiRequestsService>();
 builder.Services.AddHttpClient("private-ai", client =>
 {
     var endpoint = builder.Configuration["AiChat:BaseUrl"] ?? "http://127.0.0.1:8000/";
@@ -69,6 +70,8 @@ builder.Services.AddHttpClient("private-ai", client =>
     AllowAutoRedirect = false,
     UseCookies = false
 });
+builder.Services.AddHttpClient<ChatExecutionService>("private-ai");
+builder.Services.AddHttpClient<AiRequestsService>("private-ai");
 builder.Services.AddSingleton<CodeService>();
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddScoped<RevokeSessionUseCase>();

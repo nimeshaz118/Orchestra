@@ -8,10 +8,8 @@ public partial class OrchestraDbContext
     public DbSet<ConversationCreateKey> ConversationCreateKeys => Set<ConversationCreateKey>();
     public DbSet<ConversationMessage> ConversationMessages => Set<ConversationMessage>();
 
-    private static void ConfigureChat(ModelBuilder modelBuilder)
+    private static void ConfigureConversations(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<Notification>()
-            .Property(x => x.DismissedAt).HasColumnName("dismissed_at");
         modelBuilder.Entity<Conversation>(entity =>
         {
             entity.Property(x => x.IsArchived).HasColumnName("is_archived");
@@ -24,7 +22,6 @@ public partial class OrchestraDbContext
             entity.Property(x => x.ChatPricingId).HasColumnName("chat_pricing_id");
             entity.Property(x => x.ChatReservedCredits).HasPrecision(20, 8).HasColumnName("chat_reserved_credits");
             entity.Property(x => x.ChatCreditsPerUsd).HasPrecision(20, 8).HasColumnName("chat_credits_per_usd");
-            entity.Property(x => x.CancellationRequestedAt).HasColumnName("cancellation_requested_at");
         });
         modelBuilder.Entity<ConversationCreateKey>(entity =>
         {
