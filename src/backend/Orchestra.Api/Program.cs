@@ -62,7 +62,7 @@ builder.Services.AddScoped<ChatStreamService>();
 builder.Services.AddScoped<NotificationsService>();
 builder.Services.AddHttpClient("private-ai", client =>
 {
-    var endpoint = builder.Configuration["AiChat:BaseUrl"] ?? "http://127.0.0.1:8000/";
+    var endpoint = builder.Configuration["AiService:BaseUrl"] ?? "http://127.0.0.1:8000/";
     client.BaseAddress = new Uri(endpoint.EndsWith('/') ? endpoint : endpoint + "/");
     client.Timeout = Timeout.InfiniteTimeSpan;
 }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler

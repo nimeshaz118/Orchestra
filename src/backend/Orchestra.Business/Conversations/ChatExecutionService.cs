@@ -40,7 +40,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             }
             using var message = new HttpRequestMessage(HttpMethod.Post, "internal/v1/chat/stream");
             message.Headers.Authorization = new AuthenticationHeaderValue(
-                "Bearer", config["AiChat:ServiceToken"]);
+                "Bearer", config["AiService:ServiceToken"]);
             message.Content = JsonContent.Create(new
             {
                 requestId = chat.RequestId, messages = chat.Messages,
