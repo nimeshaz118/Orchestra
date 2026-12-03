@@ -9,6 +9,10 @@ public partial class OrchestraDbContext
 
     partial void OnModelCreatingPartial(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<AdditionalCreditRequest>()
+            .Property(request => request.UpdatedAt)
+            .IsConcurrencyToken();
+
         modelBuilder.Entity<PlatformSetting>()
             .Property(setting => setting.IsApplied)
             .HasColumnName("is_applied")
