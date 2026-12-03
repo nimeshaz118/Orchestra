@@ -9,7 +9,7 @@ namespace Orchestra.Api.Modules.Conversations;
 
 public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits credits, IConfiguration config)
 {
-    private int MaxOutput => config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 512;
+    private int MaxOutput => config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 2048;
     private decimal Rate => config.GetValue<decimal?>("AiChat:CreditsPerUsd") ?? 1000m;
 
     public async Task<PreparedChat> PrepareAsync(Guid userId, Guid conversationId,
