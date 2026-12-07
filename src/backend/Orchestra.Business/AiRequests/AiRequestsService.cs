@@ -77,7 +77,7 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
         if (request.Status != "PROCESSING")
             throw new ApiException(409, "REQUEST_NOT_CANCELLABLE", "Check the current request status.");
 
-        var token = configuration["AiChat:ServiceToken"];
+        var token = configuration["AiService:ServiceToken"];
         if (string.IsNullOrWhiteSpace(token))
             throw new ApiException(503, "AI_SERVICE_UNAVAILABLE",
                 "Cancellation was recorded, but the private AI service is not configured.", retryable: true);

@@ -9,7 +9,7 @@ namespace Orchestra.Api.Modules.Conversations;
 
 public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits credits, IConfiguration config)
 {
-    private int MaxOutput => config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 512;
+    private int MaxOutput => config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 2048;
     private decimal Rate => config.GetValue<decimal?>("AiChat:CreditsPerUsd") ?? 1000m;
 
     public async Task<PreparedChat> PrepareAsync(Guid userId, Guid conversationId,
@@ -21,8 +21,8 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
         if (string.IsNullOrWhiteSpace(clientKey) || clientKey.Length > 150)
             throw new ApiException(400, "VALIDATION_ERROR", "Supply an Idempotency-Key (up to 150 characters).");
         if (MaxOutput is < 1 or > 4096 || Rate <= 0 ||
-            string.IsNullOrWhiteSpace(config["AiChat:BaseUrl"]) ||
-            string.IsNullOrWhiteSpace(config["AiChat:ServiceToken"]))
+            string.IsNullOrWhiteSpace(config["AiService:BaseUrl"]) ||
+            string.IsNullOrWhiteSpace(config["AiService:ServiceToken"]))
             throw new ApiException(503, "AI_SERVICE_UNAVAILABLE", "The private AI service is not configured.");
 
         var dbKey = ConversationsService.Hash(userId + ":" + conversationId + ":" + clientKey);

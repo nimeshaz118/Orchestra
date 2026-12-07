@@ -40,7 +40,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             }
             using var message = new HttpRequestMessage(HttpMethod.Post, "internal/v1/chat/stream");
             message.Headers.Authorization = new AuthenticationHeaderValue(
-                "Bearer", config["AiChat:ServiceToken"]);
+                "Bearer", config["AiService:ServiceToken"]);
             message.Content = JsonContent.Create(new
             {
                 requestId = chat.RequestId, messages = chat.Messages,
@@ -117,6 +117,19 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 throw new InvalidOperationException("Provider usage is unknown.");
             var settled = await credits.SettleAsync(chat.RequestId, input.Value,
                 output.Value, answer.ToString(), CancellationToken.None);
+            if (settled.EmptyResponse)
+            {
+                logger.LogWarning("Model returned no answer for chat request {RequestId}", chat.RequestId);
+                await emit("error", new
+                {
+                    code = "EMPTY_MODEL_RESPONSE",
+                    message = "The model finished without returning an answer. Try again with a new message key.",
+                    usage = new { inputTokens = input, outputTokens = output },
+                    creditsSettled = settled.Charged,
+                    creditsReleased = settled.Released
+                }, disconnected);
+                return;
+            }
             await emit(cancelledByProvider || settled.Cancelled ? "cancelled" : "completed", new
             {
                 assistantMessageId = settled.MessageId,
@@ -190,7 +203,10 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             {
                 code = saved.FailureCode ?? "REQUEST_IN_PROGRESS",
                 message = saved.Status == "PROCESSING"
-                    ? "The original request is still running." : "Inspect the saved request status.",
+                    ? "The original request is still running."
+                    : saved.FailureCode == "EMPTY_MODEL_RESPONSE"
+                        ? "The model finished without returning an answer. Try again with a new message key."
+                        : "Inspect the saved request status.",
                 partialOutputSaved = false
             }, ct);
             return;

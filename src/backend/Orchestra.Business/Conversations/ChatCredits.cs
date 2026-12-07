@@ -96,7 +96,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         return released;
     }
 
-    public async Task<(Guid? MessageId, decimal Charged, decimal Released, bool Cancelled)> SettleAsync(Guid requestId,
+    public async Task<(Guid? MessageId, decimal Charged, decimal Released, bool Cancelled, bool EmptyResponse)> SettleAsync(Guid requestId,
         int input, int output, string text, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
@@ -138,10 +138,16 @@ public sealed class ChatCredits(OrchestraDbContext db)
         }
         account.Version++;
         var cancelled = request.CancellationRequestedAt is not null;
-        request.Status = cancelled ? "CANCELLED" : "COMPLETED";
+        var emptyResponse = !cancelled && string.IsNullOrWhiteSpace(text);
+        request.Status = cancelled ? "CANCELLED" : emptyResponse ? "FAILED" : "COMPLETED";
+        if (emptyResponse)
+        {
+            request.FailureCode = "EMPTY_MODEL_RESPONSE";
+            request.FailureMessage = "The model finished without returning an answer. Try again with a new message key.";
+        }
         request.CompletedAt = now;
         Guid? messageId = null;
-        if (!cancelled || text.Length > 0)
+        if (!emptyResponse && (!cancelled || text.Length > 0))
         {
             messageId = Guid.NewGuid();
             db.ConversationMessages.Add(new ConversationMessage
@@ -155,7 +161,9 @@ public sealed class ChatCredits(OrchestraDbContext db)
         db.AiResponses.Add(new AiResponse
         {
             ResponseId = Guid.NewGuid(), RequestId = requestId,
-            ResponseText = text, FinishReason = cancelled ? "cancelled" : "stop", CreatedAt = now
+            ResponseText = text,
+            FinishReason = cancelled ? "cancelled" : emptyResponse ? "empty" : "stop",
+            CreatedAt = now
         });
         db.UsageRecords.Add(new UsageRecord
         {
@@ -167,7 +175,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
-        return (messageId, charged, refund, cancelled);
+        return (messageId, charged, refund, cancelled, emptyResponse);
     }
 
     public async Task<bool> MarkForReconciliationAsync(Guid requestId, string partial,
