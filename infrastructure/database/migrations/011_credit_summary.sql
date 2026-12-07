@@ -160,4 +160,133 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE ai_orchestration.api_get_personal_usage_summary(
+    IN p_user_id UUID,
+    IN p_from TIMESTAMPTZ,
+    IN p_to_exclusive TIMESTAMPTZ,
+    IN p_rows REFCURSOR
+)
+LANGUAGE plpgsql AS $$
+BEGIN
+    OPEN p_rows FOR
+        WITH personal_requests AS (
+            SELECT request.request_id,
+                   request.status,
+                   request.selected_model_id,
+                   request.chat_reserved_credits
+            FROM ai_orchestration.ai_request request
+            JOIN ai_orchestration.conversation conversation
+              ON conversation.conversation_id = request.conversation_id
+            JOIN ai_orchestration.app_user app_user
+              ON app_user.user_id = conversation.user_id
+            WHERE app_user.user_id = p_user_id
+              AND app_user.role_code = 'USER'
+              AND app_user.status = 'ACTIVE'
+              AND app_user.deleted_at IS NULL
+              AND request.requested_at >= p_from
+              AND request.requested_at < p_to_exclusive
+        ),
+        personal_messages AS (
+            SELECT message.message_id
+            FROM ai_orchestration.conversation_message message
+            JOIN ai_orchestration.conversation conversation
+              ON conversation.conversation_id = message.conversation_id
+            JOIN ai_orchestration.app_user app_user
+              ON app_user.user_id = conversation.user_id
+            WHERE app_user.user_id = p_user_id
+              AND app_user.role_code = 'USER'
+              AND app_user.status = 'ACTIVE'
+              AND app_user.deleted_at IS NULL
+              AND message.created_at >= p_from
+              AND message.created_at < p_to_exclusive
+        ),
+        request_usage AS (
+            SELECT request.request_id,
+                   request.status,
+                   request.selected_model_id,
+                   request.chat_reserved_credits,
+                   usage.settlement_status,
+                   usage.is_estimated,
+                   usage.credits_consumed
+            FROM personal_requests request
+            LEFT JOIN ai_orchestration.usage_record usage
+              ON usage.request_id = request.request_id
+        ),
+        model_usage AS (
+            SELECT request.selected_model_id AS model_id,
+                   model.display_name AS model_name,
+                   COUNT(*)::INTEGER AS request_count,
+                   COALESCE(SUM(
+                       CASE
+                           WHEN request.settlement_status = 'SETTLED'
+                                AND request.is_estimated = FALSE
+                           THEN request.credits_consumed
+                           ELSE 0
+                       END
+                   ), 0)::NUMERIC(20,8) AS confirmed_credits
+            FROM request_usage request
+            JOIN ai_orchestration.ai_model model
+              ON model.model_id = request.selected_model_id
+            GROUP BY request.selected_model_id, model.display_name
+        ),
+        totals AS (
+            SELECT (SELECT COUNT(*)::INTEGER FROM personal_messages) AS total_messages,
+                   COUNT(*) FILTER (WHERE status = 'COMPLETED')::INTEGER
+                       AS completed_requests,
+                   COUNT(*) FILTER (WHERE status IN ('FAILED', 'TIMED_OUT'))::INTEGER
+                       AS failed_requests,
+                   COALESCE(SUM(
+                       CASE
+                           WHEN settlement_status = 'SETTLED'
+                                AND is_estimated = FALSE
+                           THEN credits_consumed
+                           ELSE 0
+                       END
+                   ), 0)::NUMERIC(20,8) AS confirmed_credits_consumed,
+                   COALESCE(SUM(
+                       CASE
+                           WHEN status IN ('QUEUED', 'PROCESSING')
+                           THEN chat_reserved_credits
+                           ELSE 0
+                       END
+                   ), 0)::NUMERIC(20,8) AS reserved_credits,
+                   COALESCE(SUM(
+                       CASE
+                           WHEN status = 'RECONCILIATION_REQUIRED'
+                           THEN chat_reserved_credits
+                           WHEN status NOT IN ('QUEUED', 'PROCESSING')
+                                AND settlement_status IN ('PENDING', 'RECONCILIATION_REQUIRED')
+                           THEN GREATEST(COALESCE(credits_consumed, 0), chat_reserved_credits)
+                           WHEN settlement_status = 'SETTLED' AND is_estimated = TRUE
+                           THEN credits_consumed
+                           ELSE 0
+                       END
+                   ), 0)::NUMERIC(20,8) AS uncertain_credits
+            FROM request_usage
+        )
+        SELECT (p_from AT TIME ZONE 'UTC')::DATE,
+               ((p_to_exclusive - INTERVAL '1 microsecond')
+                   AT TIME ZONE 'UTC')::DATE,
+               totals.total_messages,
+               totals.completed_requests,
+               totals.failed_requests,
+               totals.confirmed_credits_consumed,
+               totals.reserved_credits,
+               totals.uncertain_credits,
+               COALESCE((
+                   SELECT jsonb_agg(
+                       jsonb_build_object(
+                           'modelId', model_usage.model_id,
+                           'modelName', model_usage.model_name,
+                           'requestCount', model_usage.request_count,
+                           'confirmedCredits', model_usage.confirmed_credits
+                       )
+                       ORDER BY model_usage.model_name, model_usage.model_id
+                   )
+                   FROM model_usage
+               ), '[]'::JSONB)::TEXT
+        FROM totals;
+END;
+$$;
+
 COMMIT;
