@@ -4,3 +4,7 @@
 ### Get the authenticated user's credit summary
 GET {{baseUrl}}/summary
 Authorization: Bearer {{token}}
+
+### List the authenticated user's credit transactions
+GET {{baseUrl}}/transactions
+Authorization: Bearer {{token}}

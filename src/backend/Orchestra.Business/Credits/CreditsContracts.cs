@@ -8,3 +8,16 @@ public sealed record CreditsSummaryDto(
     decimal Remaining,
     DateTimeOffset ResetAt,
     string ThresholdState);
+
+/// <summary>Represents one credit ledger transaction.</summary>
+public sealed record CreditTransactionDto(
+    Guid LedgerEntryId,
+    string EntryType,
+    decimal Amount,
+    decimal AvailableDelta,
+    decimal ReservedDelta,
+    decimal AvailableBalanceAfter,
+    decimal ReservedBalanceAfter,
+    Guid? RequestId,
+    string? Description,
+    DateTime CreatedAt);

@@ -2,12 +2,54 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
+using Orchestra.Api.Models.Entities;
 using Orchestra.Api.Modules.Credits;
 
 namespace Orchestra.Api.Modules.Credits;
 
 public sealed class CreditsService(OrchestraDbContext db)
 {
+    public async Task<List<CreditTransactionDto>> GetTransactionsAsync(
+        Guid userId, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+            return await db.ReadProcedureAsync(
+                "CALL ai_orchestration.api_list_credit_transactions($1, 'api_rows')",
+                ReadTransaction, ct, userId);
+
+        var departmentId = await db.AppUsers.AsNoTracking()
+            .Where(user => user.UserId == userId &&
+                           user.RoleCode == "USER" &&
+                           user.Status == "ACTIVE" &&
+                           user.DeletedAt == null)
+            .Select(user => user.DepartmentId)
+            .SingleOrDefaultAsync(ct);
+
+        if (!departmentId.HasValue)
+            return [];
+
+        var accountId = await db.CreditAccounts.AsNoTracking()
+            .Where(account =>
+                (account.ScopeType == "DEPARTMENT" &&
+                 account.DepartmentId == departmentId) ||
+                (account.ScopeType == "ORGANIZATION" &&
+                 account.DepartmentId == null))
+            .OrderByDescending(account => account.DepartmentId == departmentId)
+            .Select(account => (Guid?)account.CreditAccountId)
+            .FirstOrDefaultAsync(ct);
+
+        if (!accountId.HasValue)
+            return [];
+
+        var entries = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(entry => entry.CreditAccountId == accountId.Value)
+            .OrderByDescending(entry => entry.CreatedAt)
+            .ThenByDescending(entry => entry.LedgerEntryId)
+            .ToListAsync(ct);
+
+        return entries.Select(MapTransaction).ToList();
+    }
+
     public async Task<CreditsSummaryDto> GetSummaryAsync(Guid userId, CancellationToken ct)
     {
         CreditsSummaryDto? summary;
@@ -154,4 +196,30 @@ public sealed class CreditsService(OrchestraDbContext db)
             new DateTimeOffset(resetAt),
             row.GetString(5));
     }
+
+    private static CreditTransactionDto ReadTransaction(NpgsqlDataReader row) =>
+        new(
+            row.GetGuid(0),
+            row.GetString(1),
+            row.GetDecimal(2),
+            row.GetDecimal(3),
+            row.GetDecimal(4),
+            row.GetDecimal(5),
+            row.GetDecimal(6),
+            row.IsDBNull(7) ? null : row.GetGuid(7),
+            row.IsDBNull(8) ? null : row.GetString(8),
+            row.GetDateTime(9));
+
+    private static CreditTransactionDto MapTransaction(CreditLedgerEntry entry) =>
+        new(
+            entry.LedgerEntryId,
+            entry.EntryType,
+            entry.Amount,
+            entry.AvailableDelta,
+            entry.ReservedDelta,
+            entry.AvailableBalanceAfter,
+            entry.ReservedBalanceAfter,
+            entry.RequestId,
+            entry.Description,
+            entry.CreatedAt);
 }

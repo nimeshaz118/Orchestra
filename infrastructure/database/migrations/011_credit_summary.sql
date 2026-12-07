@@ -117,4 +117,47 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE PROCEDURE ai_orchestration.api_list_credit_transactions(
+    IN p_user_id UUID,
+    IN p_rows REFCURSOR
+)
+LANGUAGE plpgsql AS $$
+BEGIN
+    OPEN p_rows FOR
+        WITH target_user AS (
+            SELECT department_id
+            FROM ai_orchestration.app_user
+            WHERE user_id = p_user_id
+              AND role_code = 'USER'
+              AND status = 'ACTIVE'
+              AND deleted_at IS NULL
+        ),
+        selected_account AS (
+            SELECT account.credit_account_id
+            FROM target_user user_scope
+            JOIN ai_orchestration.credit_account account
+              ON (account.scope_type = 'DEPARTMENT'
+                  AND account.department_id = user_scope.department_id)
+              OR (account.scope_type = 'ORGANIZATION'
+                  AND account.department_id IS NULL)
+            ORDER BY CASE WHEN account.scope_type = 'DEPARTMENT' THEN 0 ELSE 1 END
+            LIMIT 1
+        )
+        SELECT entry.ledger_entry_id,
+               entry.entry_type,
+               entry.amount,
+               entry.available_delta,
+               entry.reserved_delta,
+               entry.available_balance_after,
+               entry.reserved_balance_after,
+               entry.request_id,
+               entry.description,
+               entry.created_at
+        FROM ai_orchestration.credit_ledger_entry entry
+        JOIN selected_account account
+          ON account.credit_account_id = entry.credit_account_id
+        ORDER BY entry.created_at DESC, entry.ledger_entry_id DESC;
+END;
+$$;
+
 COMMIT;
