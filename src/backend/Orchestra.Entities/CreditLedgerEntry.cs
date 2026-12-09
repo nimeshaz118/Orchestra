@@ -11,6 +11,8 @@ public partial class CreditLedgerEntry
 
     public Guid? RequestId { get; set; }
 
+    public Guid? CreditRequestId { get; set; }
+
     public Guid? ReservationId { get; set; }
 
     public string EntryType { get; set; } = null!;
@@ -36,6 +38,8 @@ public partial class CreditLedgerEntry
     public DateTime CreatedAt { get; set; }
 
     public virtual CreditAccount CreditAccount { get; set; } = null!;
+
+    public virtual AdditionalCreditRequest? CreditRequest { get; set; }
 
     public virtual AppUser? PerformedByUser { get; set; }
 

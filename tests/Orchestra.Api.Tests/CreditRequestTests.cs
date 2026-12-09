@@ -12,6 +12,45 @@ namespace Orchestra.Api.Tests;
 public sealed class CreditRequestTests
 {
     [Fact]
+    public async Task Admin_and_super_admin_can_view_all_credit_requests_without_mutation_access()
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Engineering", "ACTIVE");
+        await host.SeedUserAsync("requester@example.test", "USER", departmentId);
+        await host.SeedUserAsync("admin@example.test", "ADMIN");
+        await host.SeedUserAsync("super@example.test", "SUPER_ADMIN");
+        var requestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", new DateTime(2025, 1, 2, 0, 0, 0, DateTimeKind.Utc));
+        var admin = await host.LoginClientAsync("admin@example.test");
+        var superAdmin = await host.LoginClientAsync("super@example.test");
+
+        foreach (var client in new[] { admin, superAdmin })
+        {
+            var listResponse = await client.GetAsync("/api/v1/credit-requests");
+            Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+            var list = await listResponse.Content.ReadFromJsonAsync<CreditRequestPageResponse>();
+            Assert.Equal(requestId, Assert.Single(list!.Items).Id);
+
+            var getResponse = await client.GetAsync($"/api/v1/credit-requests/{requestId}");
+            Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+            Assert.Equal(requestId,
+                (await getResponse.Content.ReadFromJsonAsync<CreditRequestResponse>())?.Id);
+
+            var createResponse = await client.PostAsJsonAsync("/api/v1/credit-requests",
+                new { requestedCredits = 10m, reason = "Admin create attempt" });
+            Assert.Equal(HttpStatusCode.Forbidden, createResponse.StatusCode);
+
+            var updateResponse = await client.PatchAsJsonAsync($"/api/v1/credit-requests/{requestId}",
+                new
+                {
+                    reason = "Admin update attempt",
+                    expectedUpdatedAt = new DateTimeOffset(2025, 1, 2, 0, 0, 0, TimeSpan.Zero)
+                });
+            Assert.Equal(HttpStatusCode.Forbidden, updateResponse.StatusCode);
+        }
+    }
+
+    [Fact]
     public async Task User_can_update_their_pending_credit_request_with_the_current_version()
     {
         await using var host = new ApiHost();
@@ -58,7 +97,7 @@ public sealed class CreditRequestTests
     }
 
     [Fact]
-    public async Task Credit_request_draft_update_rejects_finalized_or_invalid_requests()
+    public async Task Credit_request_pending_update_rejects_finalized_or_invalid_requests()
     {
         await using var host = new ApiHost();
         var departmentId = await host.SeedDepartmentAsync("Engineering", "ACTIVE");
@@ -88,9 +127,11 @@ public sealed class CreditRequestTests
             });
         Assert.Equal(HttpStatusCode.NotFound, otherOwnerUpdate.StatusCode);
 
-        var missingVersion = await client.PatchAsJsonAsync(
+        var updateWithoutVersion = await client.PatchAsJsonAsync(
             $"/api/v1/credit-requests/{pendingRequestId}", new { reason = "Missing version" });
-        Assert.Equal((HttpStatusCode)422, missingVersion.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, updateWithoutVersion.StatusCode);
+        Assert.Equal("Missing version",
+            (await updateWithoutVersion.Content.ReadFromJsonAsync<CreditRequestResponse>())?.Reason);
 
         var invalidAmount = await client.PatchAsJsonAsync(
             $"/api/v1/credit-requests/{pendingRequestId}",
@@ -199,7 +240,7 @@ public sealed class CreditRequestTests
     }
 
     [Fact]
-    public async Task Credit_request_list_rejects_invalid_filters_and_requires_user_role()
+    public async Task Credit_request_list_rejects_invalid_filters_and_requires_authentication()
     {
         await using var host = new ApiHost();
         await host.SeedUserAsync("requester@example.test", "USER");
@@ -222,8 +263,7 @@ public sealed class CreditRequestTests
         var unauthenticated = await host.CreateClient().GetAsync("/api/v1/credit-requests");
         Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
         var admin = await host.LoginClientAsync("admin@example.test");
-        Assert.Equal(HttpStatusCode.Forbidden,
-            (await admin.GetAsync("/api/v1/credit-requests")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/api/v1/credit-requests")).StatusCode);
     }
 
     [Fact]
@@ -339,6 +379,124 @@ public sealed class CreditRequestTests
         Assert.Equal(0, await GetRequestCountAsync(host));
     }
 
+    [Fact]
+    public async Task Admin_can_approve_and_reject_pending_requests_and_only_approval_allocates_user_credits()
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Engineering", "ACTIVE");
+        await host.SeedUserAsync("requester@example.test", "USER", departmentId);
+        await host.SeedUserAsync("admin@example.test", "ADMIN");
+        await host.SeedUserAsync("super@example.test", "SUPER_ADMIN");
+        var approvedRequestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", DateTime.UtcNow);
+        var secondApprovedRequestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", DateTime.UtcNow.AddTicks(1));
+        var rejectedRequestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", DateTime.UtcNow.AddTicks(2));
+        var admin = await host.LoginClientAsync("admin@example.test");
+        var superAdmin = await host.LoginClientAsync("super@example.test");
+
+        var approval = await admin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{approvedRequestId}/approve",
+            new { decisionNote = "Approved for the current project" });
+        Assert.Equal(HttpStatusCode.OK, approval.StatusCode);
+        var approved = await approval.Content.ReadFromJsonAsync<CreditRequestDecisionResponse>();
+        Assert.NotNull(approved);
+        Assert.Equal(approvedRequestId, approved.Request.Id);
+        Assert.Equal("APPROVED", approved.Request.Status);
+        Assert.Equal("Approved for the current project", approved.Request.DecisionNote);
+        Assert.NotNull(approved.Request.ReviewedByUserId);
+        Assert.NotNull(approved.Request.ReviewedAt);
+        Assert.Equal(25m, approved.UserAvailableCredits);
+
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OrchestraDbContext>();
+            var user = await db.AppUsers.SingleAsync(item => item.Email == "requester@example.test");
+            var account = await db.CreditAccounts.SingleAsync();
+            Assert.Equal("USER", account.ScopeType);
+            Assert.Equal(user.UserId, account.UserId);
+            Assert.Equal(25m, account.AvailableCredits);
+            var ledger = await db.CreditLedgerEntries.SingleAsync();
+            Assert.Equal(approvedRequestId, ledger.CreditRequestId);
+            Assert.Equal("ALLOCATION", ledger.EntryType);
+            Assert.Equal(25m, ledger.Amount);
+            Assert.Equal(25m, ledger.AvailableDelta);
+            Assert.Equal(25m, ledger.AvailableBalanceAfter);
+            Assert.Equal(0m, ledger.ReservedBalanceAfter);
+        }
+
+        var repeatedApproval = await admin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{approvedRequestId}/approve", new { });
+        Assert.Equal(HttpStatusCode.Conflict, repeatedApproval.StatusCode);
+        Assert.Equal("CREDIT_REQUEST_NOT_PENDING",
+            (await repeatedApproval.Content.ReadFromJsonAsync<ApiError>())?.Code);
+
+        var secondApproval = await superAdmin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{secondApprovedRequestId}/approve", new { });
+        Assert.Equal(HttpStatusCode.OK, secondApproval.StatusCode);
+        Assert.Equal(50m,
+            (await secondApproval.Content.ReadFromJsonAsync<CreditRequestDecisionResponse>())
+            ?.UserAvailableCredits);
+
+        var rejection = await superAdmin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{rejectedRequestId}/reject",
+            new { decisionNote = "Please provide a clearer estimate" });
+        Assert.Equal(HttpStatusCode.OK, rejection.StatusCode);
+        var rejected = await rejection.Content.ReadFromJsonAsync<CreditRequestResponse>();
+        Assert.NotNull(rejected);
+        Assert.Equal("REJECTED", rejected.Status);
+        Assert.Equal("Please provide a clearer estimate", rejected.DecisionNote);
+        Assert.NotNull(rejected.ReviewedByUserId);
+
+        var repeatedRejection = await admin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{rejectedRequestId}/reject", new { });
+        Assert.Equal(HttpStatusCode.Conflict, repeatedRejection.StatusCode);
+
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OrchestraDbContext>();
+            Assert.Equal(50m, (await db.CreditAccounts.SingleAsync()).AvailableCredits);
+            Assert.Equal(2, await db.CreditLedgerEntries.CountAsync());
+        }
+    }
+
+    [Fact]
+    public async Task Credit_request_decisions_require_admin_and_validate_request_and_decision_note()
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Engineering", "ACTIVE");
+        await host.SeedUserAsync("requester@example.test", "USER", departmentId);
+        await host.SeedUserAsync("admin@example.test", "ADMIN");
+        var requestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", DateTime.UtcNow);
+        var user = await host.LoginClientAsync("requester@example.test");
+        var admin = await host.LoginClientAsync("admin@example.test");
+
+        var denied = await user.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{requestId}/approve", new { });
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        var missing = await admin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{Guid.NewGuid()}/approve", new { });
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal("CREDIT_REQUEST_NOT_FOUND",
+            (await missing.Content.ReadFromJsonAsync<ApiError>())?.Code);
+
+        var invalidNote = await admin.PostAsJsonAsync(
+            $"/api/v1/credit-requests/{requestId}/reject",
+            new { decisionNote = new string('x', 2001) });
+        Assert.Equal((HttpStatusCode)422, invalidNote.StatusCode);
+        Assert.Equal("INVALID_CREDIT_REQUEST_DECISION",
+            (await invalidNote.Content.ReadFromJsonAsync<ApiError>())?.Code);
+
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OrchestraDbContext>();
+        Assert.Equal("PENDING", (await db.AdditionalCreditRequests.SingleAsync()).Status);
+        Assert.Empty(await db.CreditAccounts.ToListAsync());
+        Assert.Empty(await db.CreditLedgerEntries.ToListAsync());
+    }
+
     private static async Task<int> GetRequestCountAsync(ApiHost host)
     {
         using var scope = host.Services.CreateScope();
@@ -376,8 +534,15 @@ public sealed class CreditRequestTests
         decimal RequestedCredits,
         string Reason,
         string Status,
+        Guid? ReviewedByUserId,
+        DateTimeOffset? ReviewedAt,
+        string? DecisionNote,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);
+
+    private sealed record CreditRequestDecisionResponse(
+        CreditRequestResponse Request,
+        decimal? UserAvailableCredits);
 
     private sealed record CreditRequestPageResponse(
         IReadOnlyList<CreditRequestResponse> Items,

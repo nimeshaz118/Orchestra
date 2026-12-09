@@ -1,0 +1,36 @@
+@baseUrl = https://localhost:7235
+@userToken = replace-with-user-access-token
+@adminToken = replace-with-admin-access-token
+@creditRequestId = replace-with-pending-credit-request-id
+
+### Submit a credit request as a user
+POST {{baseUrl}}/api/v1/credit-requests
+Authorization: Bearer {{userToken}}
+Content-Type: application/json
+
+{
+  "requestedCredits": 125.5,
+  "reason": "Additional credits needed for the current project"
+}
+
+### List pending requests as an admin
+GET {{baseUrl}}/api/v1/credit-requests?status=PENDING
+Authorization: Bearer {{adminToken}}
+
+### Approve a pending request and allocate its credits to the requester
+POST {{baseUrl}}/api/v1/credit-requests/{{creditRequestId}}/approve
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "decisionNote": "Approved for the current project"
+}
+
+### Reject a pending request without changing the requester's balance
+POST {{baseUrl}}/api/v1/credit-requests/{{creditRequestId}}/reject
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "decisionNote": "Please provide a clearer estimate"
+}

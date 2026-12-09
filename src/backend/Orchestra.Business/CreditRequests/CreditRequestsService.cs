@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
 using Orchestra.Api.Models.Entities;
@@ -16,7 +17,7 @@ public sealed record ListCreditRequestsQuery(
     int Page = 1,
     int PageSize = 20);
 
-public sealed record UpdateCreditRequestDraftRequest
+public sealed record UpdateCreditRequestRequest
 {
     public JsonElement RequestedCredits { get; init; }
     public JsonElement Reason { get; init; }
@@ -33,8 +34,17 @@ public sealed record CreditRequestDto(
     decimal RequestedCredits,
     string Reason,
     string Status,
+    Guid? ReviewedByUserId,
+    DateTimeOffset? ReviewedAt,
+    string? DecisionNote,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt);
+
+public sealed record ReviewCreditRequestRequest(string? DecisionNote = null);
+
+public sealed record CreditRequestDecisionDto(
+    CreditRequestDto Request,
+    decimal? UserAvailableCredits);
 
 public sealed record CreditRequestPageDto(
     IReadOnlyList<CreditRequestDto> Items,
@@ -50,20 +60,20 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
     private static readonly string[] CreditRequestStatuses = ["PENDING", "APPROVED", "REJECTED", "CANCELLED"];
 
     public async Task<CreditRequestDto> GetAsync(
-        Guid userId, Guid requestId, CancellationToken ct)
+        Guid userId, Guid requestId, bool includeAllRequests, CancellationToken ct)
     {
         var request = await db.AdditionalCreditRequests.AsNoTracking()
             .SingleOrDefaultAsync(item =>
                 item.AdditionalCreditRequestId == requestId &&
-                item.RequestedByUserId == userId, ct);
+                (includeAllRequests || item.RequestedByUserId == userId), ct);
 
         return request is null
             ? throw new ApiException(404, "CREDIT_REQUEST_NOT_FOUND", "The credit request was not found.")
             : ToDto(request);
     }
 
-    public async Task<CreditRequestDto> UpdateDraftAsync(
-        Guid userId, Guid requestId, UpdateCreditRequestDraftRequest update, CancellationToken ct)
+    public async Task<CreditRequestDto> UpdatePendingAsync(
+        Guid userId, Guid requestId, UpdateCreditRequestRequest update, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>();
         if (update.AdditionalProperties is { Count: > 0 } additionalProperties)
@@ -104,8 +114,6 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
         if (requestedCredits is null && update.RequestedCredits.ValueKind == JsonValueKind.Undefined &&
             update.Reason.ValueKind == JsonValueKind.Undefined)
             errors["request"] = ["Provide requestedCredits or reason to update."];
-        if (update.ExpectedUpdatedAt is null)
-            errors["expectedUpdatedAt"] = ["Provide the updatedAt value returned by the API."];
 
         if (errors.Count > 0)
             throw new ApiException(
@@ -119,8 +127,8 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
             throw new ApiException(
                 409, "CREDIT_REQUEST_NOT_EDITABLE", "Only pending credit requests can be updated.");
 
-        var expectedUpdatedAt = update.ExpectedUpdatedAt!.Value.UtcDateTime;
-        if (creditRequest.UpdatedAt != expectedUpdatedAt)
+        if (update.ExpectedUpdatedAt is { } expectedUpdatedAt &&
+            creditRequest.UpdatedAt != expectedUpdatedAt.UtcDateTime)
             throw CreditRequestVersionConflict();
 
         if (requestedCredits is { } amountToSet)
@@ -147,7 +155,7 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
     }
 
     public async Task<CreditRequestPageDto> ListAsync(
-        Guid userId, ListCreditRequestsQuery query, CancellationToken ct)
+        Guid userId, ListCreditRequestsQuery query, bool includeAllRequests, CancellationToken ct)
     {
         var errors = new Dictionary<string, string[]>();
         var status = query.Status?.Trim().ToUpperInvariant();
@@ -172,7 +180,7 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
                 422, "INVALID_CREDIT_REQUEST_FILTER", "One or more credit request filters are invalid.", errors);
 
         var requests = db.AdditionalCreditRequests.AsNoTracking()
-            .Where(request => request.RequestedByUserId == userId);
+            .Where(request => includeAllRequests || request.RequestedByUserId == userId);
         if (status is not null)
             requests = requests.Where(request => request.Status == status);
         if (query.CreatedFrom is { } from)
@@ -254,6 +262,179 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
         return ToDto(creditRequest);
     }
 
+    public async Task<CreditRequestDecisionDto> ApproveAsync(
+        Guid requestId, Guid reviewerId, ReviewCreditRequestRequest decision, CancellationToken ct)
+    {
+        var decisionNote = ValidateDecisionNote(decision.DecisionNote);
+        if (db.Database.IsNpgsql())
+            return await ReviewWithPostgresAsync(
+                requestId, reviewerId, "APPROVED", decisionNote, ct);
+
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+        var transition = await TransitionPendingRequestAsync(
+            requestId, reviewerId, "APPROVED", decisionNote, ct);
+        var (accountId, available, reserved) = await AddUserCreditsInMemoryAsync(
+            transition.UserId, transition.Amount, ct);
+
+        db.CreditLedgerEntries.Add(new CreditLedgerEntry
+        {
+            LedgerEntryId = Guid.NewGuid(),
+            CreditAccountId = accountId,
+            CreditRequestId = requestId,
+            EntryType = "ALLOCATION",
+            Amount = transition.Amount,
+            AvailableDelta = transition.Amount,
+            ReservedDelta = 0,
+            AvailableBalanceAfter = available,
+            ReservedBalanceAfter = reserved,
+            IdempotencyKey = $"credit-request:{requestId}:approved",
+            Description = decisionNote ?? "Credit request approved",
+            CorrelationId = Guid.NewGuid(),
+            PerformedByUserId = reviewerId,
+            CreatedAt = DateTime.UtcNow
+        });
+
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+
+        var request = await db.AdditionalCreditRequests.AsNoTracking()
+            .SingleAsync(item => item.AdditionalCreditRequestId == requestId, ct);
+        return new CreditRequestDecisionDto(ToDto(request), available);
+    }
+
+    public async Task<CreditRequestDto> RejectAsync(
+        Guid requestId, Guid reviewerId, ReviewCreditRequestRequest decision, CancellationToken ct)
+    {
+        var decisionNote = ValidateDecisionNote(decision.DecisionNote);
+        if (db.Database.IsNpgsql())
+            return (await ReviewWithPostgresAsync(
+                requestId, reviewerId, "REJECTED", decisionNote, ct)).Request;
+
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+
+        await TransitionPendingRequestAsync(
+            requestId, reviewerId, "REJECTED", decisionNote, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+
+        var request = await db.AdditionalCreditRequests.AsNoTracking()
+            .SingleAsync(item => item.AdditionalCreditRequestId == requestId, ct);
+        return ToDto(request);
+    }
+
+    private async Task<(Guid UserId, decimal Amount)> TransitionPendingRequestAsync(
+        Guid requestId, Guid reviewerId, string status, string? decisionNote, CancellationToken ct)
+    {
+        var reviewedAt = DateTime.UtcNow;
+        var request = await db.AdditionalCreditRequests.SingleOrDefaultAsync(
+                item => item.AdditionalCreditRequestId == requestId, ct)
+            ?? throw CreditRequestNotFound();
+
+        if (request.Status != "PENDING")
+            throw CreditRequestNotPending();
+
+        request.Status = status;
+        request.ReviewedByUserId = reviewerId;
+        request.ReviewedAt = reviewedAt;
+        request.DecisionNote = decisionNote;
+        request.UpdatedAt = reviewedAt;
+        return (request.RequestedByUserId, request.RequestedCredits);
+    }
+
+    private async Task<CreditRequestDecisionDto> ReviewWithPostgresAsync(
+        Guid requestId, Guid reviewerId, string decision, string? decisionNote, CancellationToken ct)
+    {
+        try
+        {
+            var rows = await db.ReadProcedureAsync(
+                "CALL ai_orchestration.api_review_additional_credit_request($1, $2, $3, $4, 'api_rows')",
+                ReadCreditRequestDecision,
+                ct,
+                requestId,
+                reviewerId,
+                decision,
+                decisionNote ?? string.Empty);
+            return rows.SingleOrDefault()
+                ?? throw new ApiException(
+                    500, "CREDIT_REQUEST_REVIEW_FAILED", "The credit request review returned no result.");
+        }
+        catch (PostgresException ex) when (ex.SqlState == "P0002")
+        {
+            throw CreditRequestNotFound();
+        }
+        catch (PostgresException ex) when (ex.SqlState == "P0001")
+        {
+            throw CreditRequestNotPending();
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.NumericValueOutOfRange)
+        {
+            throw CreditBalanceLimitExceeded();
+        }
+    }
+
+    private static CreditRequestDecisionDto ReadCreditRequestDecision(NpgsqlDataReader row)
+    {
+        var request = new CreditRequestDto(
+            row.GetGuid(0),
+            row.GetGuid(1),
+            row.GetGuid(2),
+            row.GetDecimal(3),
+            row.GetString(4),
+            row.GetString(5),
+            row.IsDBNull(6) ? null : row.GetGuid(6),
+            row.IsDBNull(7) ? null : AsUtcOffset(row.GetDateTime(7)),
+            row.IsDBNull(8) ? null : row.GetString(8),
+            AsUtcOffset(row.GetDateTime(9)),
+            AsUtcOffset(row.GetDateTime(10)));
+
+        return new CreditRequestDecisionDto(
+            request, row.IsDBNull(11) ? null : row.GetDecimal(11));
+    }
+
+    private async Task<(Guid AccountId, decimal Available, decimal Reserved)> AddUserCreditsInMemoryAsync(
+        Guid userId, decimal amount, CancellationToken ct)
+    {
+        var account = await db.CreditAccounts.SingleOrDefaultAsync(
+            item => item.ScopeType == "USER" && item.UserId == userId, ct);
+        if (account is null)
+        {
+            account = new CreditAccount
+            {
+                CreditAccountId = Guid.NewGuid(),
+                ScopeType = "USER",
+                UserId = userId,
+                AvailableCredits = amount,
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow,
+                Version = 1
+            };
+            db.CreditAccounts.Add(account);
+        }
+        else
+        {
+            if (account.AvailableCredits > MaximumRequestedCredits - amount)
+                throw CreditBalanceLimitExceeded();
+            account.AvailableCredits += amount;
+            account.Version++;
+            account.UpdatedAt = DateTime.UtcNow;
+        }
+
+        return (account.CreditAccountId, account.AvailableCredits, account.ReservedCredits);
+    }
+
+    private static string? ValidateDecisionNote(string? value)
+    {
+        var note = value?.Trim();
+        if (note?.Length > MaximumReasonLength)
+            throw new ApiException(
+                422,
+                "INVALID_CREDIT_REQUEST_DECISION",
+                "The credit request decision is invalid.",
+                new Dictionary<string, string[]> { ["decisionNote"] = ["Decision note cannot exceed 2000 characters."] });
+        return string.IsNullOrEmpty(note) ? null : note;
+    }
+
     private static CreditRequestDto ToDto(AdditionalCreditRequest request) =>
         new(
             request.AdditionalCreditRequestId,
@@ -262,8 +443,16 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
             request.RequestedCredits,
             request.Reason,
             request.Status,
-            new DateTimeOffset(request.CreatedAt, TimeSpan.Zero),
-            new DateTimeOffset(request.UpdatedAt, TimeSpan.Zero));
+            request.ReviewedByUserId,
+            request.ReviewedAt is null
+                ? null
+                : AsUtcOffset(request.ReviewedAt.Value),
+            request.DecisionNote,
+            AsUtcOffset(request.CreatedAt),
+            AsUtcOffset(request.UpdatedAt));
+
+    private static DateTimeOffset AsUtcOffset(DateTime value) =>
+        new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
 
     private static bool IsValidRequestedCredits(decimal amount) =>
         amount > 0 &&
@@ -276,4 +465,12 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
     private static ApiException CreditRequestVersionConflict() =>
         new(409, "CREDIT_REQUEST_VERSION_CONFLICT",
             "The credit request has changed. Reload it and retry your update.");
+
+    private static ApiException CreditRequestNotPending() =>
+        new(409, "CREDIT_REQUEST_NOT_PENDING",
+            "Only pending credit requests can be approved or rejected.");
+
+    private static ApiException CreditBalanceLimitExceeded() =>
+        new(409, "USER_CREDIT_BALANCE_LIMIT",
+            "The user's credit balance cannot exceed the supported maximum.");
 }
