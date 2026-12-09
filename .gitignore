@@ -76,3 +76,9 @@ Desktop.ini
 docker-compose.sonarqube.yml
 **/coverage.xml
 report-task.txt
+
+#postman collections
+**/postman/
+*.postman_collection.json
+*.postman_environment.json
+resources.yaml
