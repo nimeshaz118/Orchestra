@@ -58,6 +58,7 @@ builder.Services.AddScoped<RevokeOtherSessionsUseCase>();
 builder.Services.AddScoped<ProvidersService>();
 builder.Services.AddScoped<ProviderHealthService>();
 builder.Services.AddScoped<CatalogTestsService>();
+builder.Services.AddScoped<ReadinessCatalog>();
 builder.Services.AddSingleton<MaintenanceRequests>();
 builder.Services.AddScoped<MaintenanceService>();
 builder.Services.AddScoped<IMaintenanceReadiness, MaintenanceReadiness>();

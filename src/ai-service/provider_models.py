@@ -1,21 +1,29 @@
 import json
 import socket
 import ssl
+from contextlib import suppress
 from dataclasses import dataclass, field
-from http.client import HTTPException as HttpClientError, HTTPSConnection
+from http.client import HTTPException as HttpClientError, HTTPResponse, HTTPSConnection
 from ipaddress import IPv6Address, ip_address, ip_network
+from threading import Event, Lock
 from time import monotonic
-from typing import Any
+from typing import Any, Generator
 from urllib.parse import SplitResult
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult
-from pydantic import PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 GLOBAL_IPV6_UNICAST = ip_network("2000::/3")
+
+
+class ProviderConnectionRequest(BaseModel):
+    base_url: str = Field(alias="baseUrl")
+    credential_reference: str | None = Field(alias="credentialReference")
+    timeout_seconds: int = Field(alias="timeoutSeconds", ge=1, le=600)
 
 
 class ProviderError(Exception):
@@ -24,12 +32,50 @@ class ProviderError(Exception):
         self.status_code = status_code
 
 
+class ProviderCancelled(Exception):
+    pass
+
+
+class ProviderCall:
+    def __init__(self):
+        self.cancelled = Event()
+        self._lock = Lock()
+        self._connection: PublicHTTPSConnection | None = None
+
+    def attach(self, connection: "PublicHTTPSConnection") -> None:
+        with self._lock:
+            if self.cancelled.is_set():
+                raise ProviderCancelled
+            self._connection = connection
+
+    def detach(self) -> None:
+        with self._lock:
+            self._connection = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            if self._connection is not None:
+                self._connection.interrupt()
+
+
 class PublicHTTPSConnection(HTTPSConnection):
     def __init__(self, host: str, port: int | None, *, timeout: int):
         self.tls_context = ssl.create_default_context()
+        self._interrupted = Event()
+        self._transport: socket.socket | None = None
         super().__init__(host, self.default_port if port is None else port, timeout=timeout, context=self.tls_context)
 
+    def interrupt(self) -> None:
+        self._interrupted.set()
+        transport = self._transport
+        if transport is not None:
+            with suppress(OSError):
+                transport.shutdown(socket.SHUT_RDWR)
+
     def connect(self) -> None:
+        if self._interrupted.is_set():
+            raise ProviderCancelled
         deadline = monotonic() + self.timeout
         addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
         if not addresses or any(not is_public_address(address[4][0]) for address in addresses):
@@ -42,12 +88,26 @@ class PublicHTTPSConnection(HTTPSConnection):
             if remaining <= 0:
                 raise TimeoutError("The provider connection timed out.")
             connection = socket.socket(family, sock_type, protocol)
+            transport = self._transport = connection
             connection.settimeout(remaining)
             try:
+                if self._interrupted.is_set():
+                    raise ProviderCancelled
                 connection.connect(address)
-                self.sock = self.tls_context.wrap_socket(connection, server_hostname=self.host)
+                transport = self.tls_context.wrap_socket(connection, server_hostname=self.host,
+                                                         do_handshake_on_connect=False)
+                self._transport = transport
+                if self._interrupted.is_set():
+                    raise ProviderCancelled
+                transport.do_handshake()
+                self.sock = transport
+            except ProviderCancelled:
+                transport.close()
+                raise
             except OSError as error:
-                connection.close()
+                transport.close()
+                if self._interrupted.is_set():
+                    raise ProviderCancelled from None
                 last_error = error
             else:
                 return
@@ -67,24 +127,34 @@ class ProviderEndpoint:
     timeout_seconds: int
     api_key: str | None = field(repr=False)
 
-    def request_json(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        headers = {"Accept": "application/json"}
+    def _headers(self, accept: str, has_payload: bool) -> dict[str, str]:
+        headers = {"Accept": accept}
         if self.api_key is not None:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        if payload is not None:
+        if has_payload:
             headers["Content-Type"] = "application/json"
+        return headers
 
+    @staticmethod
+    def _check_status(response: HTTPResponse) -> None:
+        if response.status in (408, 504):
+            raise ProviderError(504, "The provider timed out.")
+        if response.status == 429 or response.status >= 500:
+            raise ProviderError(503, "The provider is unavailable.")
+        if response.status != 200:
+            raise ProviderError(502, "The provider rejected the request.")
+
+    def request_json(self, path: str, payload: dict[str, Any] | None = None, *,
+                     call: ProviderCall | None = None) -> dict[str, Any]:
         connection = PublicHTTPSConnection(self.address.hostname, self.address.port, timeout=self.timeout_seconds)
         try:
+            if call is not None:
+                call.attach(connection)
             connection.request("GET" if payload is None else "POST", f"{self.address.path}/{path}",
-                               None if payload is None else json.dumps(payload), headers)
+                               None if payload is None else json.dumps(payload),
+                               self._headers("application/json", payload is not None))
             with connection.getresponse() as response:
-                if response.status in (408, 504):
-                    raise ProviderError(504, "The provider timed out.")
-                if response.status == 429 or response.status >= 500:
-                    raise ProviderError(503, "The provider is unavailable.")
-                if response.status != 200:
-                    raise ProviderError(502, "The provider rejected the test.")
+                self._check_status(response)
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
 
             if len(raw) > MAX_RESPONSE_BYTES:
@@ -101,16 +171,67 @@ class ProviderEndpoint:
             raise ProviderError(502, "The provider returned an invalid response.") from None
         finally:
             connection.close()
+            if call is not None:
+                call.detach()
+
+    def stream_json(self, path: str, payload: dict[str, Any],
+                    call: ProviderCall) -> Generator[dict[str, Any], None, None]:
+        connection = PublicHTTPSConnection(self.address.hostname, self.address.port, timeout=self.timeout_seconds)
+        total_bytes = 0
+        deadline = monotonic() + self.timeout_seconds
+        try:
+            call.attach(connection)
+            connection.request("POST", f"{self.address.path}/{path}", json.dumps(payload),
+                               self._headers("text/event-stream", True))
+            with connection.getresponse() as response:
+                self._check_status(response)
+                if response.headers.get_content_type() != "text/event-stream":
+                    raise ValueError("Expected an event stream.")
+                data_lines = []
+                while not call.cancelled.is_set():
+                    if monotonic() >= deadline:
+                        raise TimeoutError
+                    line = response.readline(MAX_RESPONSE_BYTES + 1)
+                    if not line:
+                        raise ValueError("The stream ended before its completion event.")
+                    total_bytes += len(line)
+                    if total_bytes > MAX_RESPONSE_BYTES:
+                        raise ValueError("The stream exceeded the response size limit.")
+                    line = line.rstrip(b"\r\n")
+                    if line.startswith(b"data:"):
+                        data_lines.append(line[5:].removeprefix(b" "))
+                    elif not line and data_lines:
+                        data = b"\n".join(data_lines)
+                        data_lines.clear()
+                        if data.strip() == b"[DONE]":
+                            return
+                        chunk = json.loads(data)
+                        if not isinstance(chunk, dict) or chunk.get("error") is not None:
+                            raise ValueError("The provider returned an invalid event.")
+                        yield chunk
+                raise ProviderCancelled
+        except TimeoutError:
+            raise ProviderError(504, "The provider timed out.") from None
+        except (OSError, HttpClientError):
+            raise ProviderError(503, "The provider is unavailable.") from None
+        except ValueError:
+            raise ProviderError(502, "The provider returned an invalid stream.") from None
+        finally:
+            connection.close()
+            call.detach()
 
 
 class ProviderChatModel(BaseChatModel):
     model: str
     max_output_tokens: int
     _endpoint: ProviderEndpoint = PrivateAttr()
+    _call: ProviderCall | None = PrivateAttr(default=None)
 
-    def __init__(self, endpoint: ProviderEndpoint, model: str, max_output_tokens: int):
+    def __init__(self, endpoint: ProviderEndpoint, model: str, max_output_tokens: int,
+                 call: ProviderCall | None = None):
         super().__init__(model=model, max_output_tokens=max_output_tokens, cache=False)
         self._endpoint = endpoint
+        self._call = call
 
     @property
     def _llm_type(self) -> str:
@@ -123,15 +244,11 @@ class ProviderChatModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": convert_to_openai_messages(messages),
-            "max_tokens": self.max_output_tokens,
-            "stream": False,
-        }
+        payload = chat_payload(self.model, messages, self.max_output_tokens, stream=False)
         if stop:
             payload["stop"] = stop
-        choices = self._endpoint.request_json("chat/completions", payload).get("choices")
+        response = self._endpoint.request_json("chat/completions", payload, call=self._call)
+        choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError(502, "The provider returned an invalid chat response.")
         message = choices[0].get("message")
@@ -139,10 +256,24 @@ class ProviderChatModel(BaseChatModel):
             raise ProviderError(502, "The provider returned an invalid chat response.")
         content = message.get("content")
         try:
-            reply = AIMessage(content="" if content is None else content)
+            reply = AIMessage(
+                content="" if content is None else content,
+                response_metadata={"provider_usage": response.get("usage"), "provider_response_id": response.get("id"),
+                                   "finish_reason": choices[0].get("finish_reason")},
+            )
         except ValueError:
             raise ProviderError(502, "The provider returned an invalid chat response.") from None
         return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+def chat_payload(model: str, messages: list[BaseMessage], max_output_tokens: int, *,
+                 stream: bool) -> dict[str, Any]:
+    return {
+        "model": model,
+        "messages": convert_to_openai_messages(messages),
+        "max_tokens": max_output_tokens,
+        "stream": stream,
+    }
 
 
 class ProviderEmbeddings(Embeddings):

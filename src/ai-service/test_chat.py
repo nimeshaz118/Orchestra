@@ -1,0 +1,199 @@
+import json
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from threading import Event
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from chat_orchestration import ChatCatalogModel, Generations
+from main import app, load_chat_models
+
+
+HEADERS = {"Authorization": "Bearer svc-token", "X-Correlation-Id": "chat-test"}
+
+
+class PrivateChatTests(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, {"ORCHESTRA_AI_SERVICE_TOKEN": "svc-token"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        registry = patch("main.generations", Generations())
+        registry.start()
+        self.addCleanup(registry.stop)
+        self.client = self.enterContext(TestClient(app))
+        self.request_id, self.model, self.provider = [str(uuid4()) for _ in range(3)]
+        self.body = {
+            "requestId": self.request_id, "userId": str(uuid4()), "conversationId": str(uuid4()),
+            "message": "What is next?", "recentHistory": [{"role": "user", "content": "Hi"}],
+            "permittedModelCandidates": [{"modelId": self.model, "providerId": self.provider, "contextLimit": 4096}],
+            "routingPolicy": {}, "serviceRestrictions": {"maxOutputTokens": 24}, "maxOutputTokens": 32,
+        }
+        self.catalog_payload = {
+            "modelId": self.model, "providerId": self.provider, "contextWindowTokens": 4096,
+            "providerModelKey": "provider/chat-v1", "baseUrl": "https://provider.example.test/v1",
+            "credentialReference": None, "timeoutSeconds": 5,
+        }
+        self.catalog = self.enterContext(patch("main.load_chat_models",
+                                               return_value=[ChatCatalogModel.model_validate(self.catalog_payload)]))
+        self.connection = self.enterContext(patch("provider_models.PublicHTTPSConnection"))
+        self.provider_reply = MagicMock(status=200)
+        self.provider_reply.__enter__.return_value = self.provider_reply
+        self.connection.return_value.getresponse.return_value = self.provider_reply
+        self.provider_reply.headers = Message()
+        self.provider_reply.headers["Content-Type"] = "text/event-stream"
+
+    def chat(self, path="/internal/chat", *, headers=HEADERS):
+        return self.client.post(path, json=self.body, headers=headers)
+
+    def cancel(self, request_id=None):
+        return self.client.post(f"/internal/requests/{request_id or self.request_id}/cancel",
+                                json={"reason": "user_cancelled"}, headers=HEADERS)
+
+    def set_lines(self, *lines):
+        self.provider_reply.readline.side_effect = [
+            b"data: " + json.dumps(line).encode() + b"\n" if isinstance(line, dict) else line for line in lines
+        ]
+
+    def test_authorization_and_correlation_are_required(self):
+        for path, payload in (
+            ("/internal/chat", self.body), ("/internal/chat/stream", self.body),
+            (f"/internal/requests/{self.request_id}/cancel", {"reason": "administrative"}),
+        ):
+            unauthenticated = self.client.post(path, json=payload, headers={"X-Correlation-Id": "chat-test"})
+            self.assertEqual(unauthenticated.status_code, 401)
+            invalid = self.client.post(path, json=payload, headers=HEADERS | {"Authorization": "Bearer invalid"})
+            self.assertEqual(invalid.status_code, 401)
+            no_trace = self.client.post(path, json=payload, headers={"Authorization": HEADERS["Authorization"]})
+            self.assertEqual(no_trace.status_code, 422)
+        self.catalog.assert_not_called()
+        self.connection.assert_not_called()
+
+    def test_complete_chat_returns_usage_and_rejects_duplicate_request(self):
+        self.provider_reply.read.return_value = (
+            b'{"id":"response-1","choices":[{"message":{"content":"Next step."}}],'
+            b'"usage":{"prompt_tokens":7,"completion_tokens":3}}'
+        )
+        response = self.chat()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Correlation-Id"], HEADERS["X-Correlation-Id"])
+        self.assertEqual(response.json(), {
+            "requestId": self.request_id, "answer": "Next step.",
+            "selectedModelId": self.model, "selectedProviderId": self.provider,
+            "usage": {"inputTokens": 7, "outputTokens": 3, "providerUsageId": "response-1"},
+            "completionStatus": "completed", "safeErrorCategory": None,
+        })
+        method, path, sent, _ = self.connection.return_value.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+        self.assertEqual(json.loads(sent), {
+            "model": "provider/chat-v1", "messages": [{"role": "user", "content": "Hi"},
+                                                     {"role": "user", "content": "What is next?"}],
+            "max_tokens": 24, "stream": False,
+        })
+        self.assertEqual(self.chat("/internal/chat/stream").status_code, 409)
+        self.assertEqual(self.cancel().json()["state"], "completed")
+        self.assertEqual(self.cancel(str(uuid4())).json()["state"], "not_found")
+
+    def test_catalog_look_up_passes_only_requested_model_ids_to_dotnet(self):
+        self.catalog.side_effect = load_chat_models
+        with patch.dict(os.environ, {"ORCHESTRA_API_BASE_URL": "http://localhost:5000"}), \
+                patch("main.HTTPConnection") as bridge:
+            bridge_response = bridge.return_value.getresponse.return_value.__enter__.return_value
+            bridge_response.status = 200
+            bridge_response.read.return_value = json.dumps([self.catalog_payload]).encode()
+            self.provider_reply.read.return_value = b'{"choices":[{"message":{"content":"Hi"}}]}'
+            response = self.chat()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["completionStatus"], "outcome_uncertain")
+            bridge.return_value.request.assert_called_once_with(
+                "POST", "/internal/v1/chat/models", body=json.dumps({"modelIds": [self.model]}),
+                headers={"Accept": "application/json", "Content-Type": "application/json", **HEADERS})
+
+    def test_chat_filters_mismatched_provider_and_preserves_uncertain_timeout(self):
+        allowed_provider = self.body["permittedModelCandidates"][0]["providerId"]
+        self.body["permittedModelCandidates"][0]["providerId"] = str(uuid4())
+        self.assertEqual(self.chat().status_code, 422)
+        self.connection.assert_not_called()
+        self.body["permittedModelCandidates"][0]["providerId"] = allowed_provider
+        self.provider_reply.status = 504
+        response = self.chat()
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.json()["completionStatus"], "outcome_uncertain")
+        self.assertEqual(response.json()["safeErrorCategory"], "PROVIDER_TIMEOUT")
+        self.assertIsNone(response.json()["usage"])
+
+    def test_stream_normalizes_model_tokens_usage_and_completion(self):
+        self.set_lines({"id": "response-1", "choices": [{"delta": {"content": "Hello"}}]}, b"\n",
+                       {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}, b"\n",
+                       b"data: [DONE]\n", b"\n")
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.headers["Content-Type"].startswith("text/event-stream"))
+        self.assertEqual([line for line in response.text.splitlines() if line.startswith("event:")],
+                         ["event: model", "event: token", "event: usage", "event: completed"])
+        self.assertIn('data: {"inputTokens":2,"outputTokens":1,"providerUsageId":"response-1"}', response.text)
+        self.assertIn('data: {"status":"completed"}', response.text)
+
+    def test_partial_stream_failure_preserves_output_without_using_backup(self):
+        backup = str(uuid4())
+        self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
+        self.catalog.return_value.append(ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup}))
+        self.set_lines({"choices": [{"delta": {"content": "Partial"}}]}, b"\n", b"")
+        response = self.chat("/internal/chat/stream")
+        self.assertIn('event: error\ndata: {"safeErrorCategory":"PROVIDER_RESPONSE_ERROR","partialOutput":"Partial"}',
+                      response.text)
+        self.connection.assert_called_once()
+
+    def test_active_stream_can_be_cancelled_repeatedly_and_keeps_partial_output(self):
+        reading, stopped = Event(), Event()
+        first_event = iter([b'data: {"choices":[{"delta":{"content":"Partial"}}]}\n', b"\n"])
+
+        def read_line(_):
+            line = next(first_event, None)
+            if line:
+                return line
+            reading.set()
+            if not stopped.wait(3):
+                raise TimeoutError
+            raise OSError
+
+        self.provider_reply.readline.side_effect = read_line
+        self.connection.return_value.interrupt.side_effect = stopped.set
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            stream = requests.submit(self.chat, "/internal/chat/stream")
+            self.assertTrue(reading.wait(3))
+            self.assertEqual(self.chat().status_code, 409)
+            cancellation = self.cancel().json()
+            self.assertEqual(cancellation["state"], "cancellation_requested")
+            self.assertEqual(cancellation["partialOutput"], "Partial")
+            self.assertFalse(cancellation["providerCancellationSupported"])
+            self.assertIn('event: cancelled\ndata: {"partialOutput":"Partial","usage":null}', stream.result(4).text)
+        repeat = self.cancel().json()
+        self.assertEqual(repeat["state"], "cancelled")
+        self.assertEqual(repeat["partialOutput"], "Partial")
+        self.connection.return_value.interrupt.assert_called_once()
+
+    def test_cancel_also_interrupts_a_nonstreaming_request(self):
+        reading, stopped = Event(), Event()
+
+        def read_reply(_):
+            reading.set()
+            if not stopped.wait(3):
+                raise TimeoutError
+            raise OSError
+
+        self.provider_reply.read.side_effect = read_reply
+        self.connection.return_value.interrupt.side_effect = stopped.set
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            reply = requests.submit(self.chat)
+            self.assertTrue(reading.wait(3))
+            self.assertEqual(self.cancel().json()["state"], "cancellation_requested")
+            response = reply.result(4)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["completionStatus"], "cancelled")
+        self.assertIsNone(response.json()["usage"])
+        self.assertEqual(self.cancel().json()["state"], "cancelled")
+

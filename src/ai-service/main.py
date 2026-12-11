@@ -1,27 +1,52 @@
+import asyncio
+import json
 import os
 import re
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException as HttpClientError, HTTPSConnection
 from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
-from provider_models import ProviderChatModel, ProviderEmbeddings, ProviderEndpoint, ProviderError
+from chat_orchestration import (
+    CancelChatRequest,
+    CancelChatResponse,
+    ChatCatalogModel,
+    ChatRequest,
+    ChatResponse,
+    ChatStreamResponse,
+    Generation,
+    Generations,
+    SelectedChat,
+    complete_chat,
+    select_chat,
+    stream_chat,
+)
+from provider_models import (
+    MAX_RESPONSE_BYTES,
+    ProviderChatModel,
+    ProviderConnectionRequest,
+    ProviderEmbeddings,
+    ProviderEndpoint,
+    ProviderError,
+)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 PROVIDER_ENV_FILE = Path(__file__).with_name(".env")
 PROVIDER_KEY_PREFIX = re.compile(r"[A-Z][A-Z0-9_]*")
 PROVIDER_KEY_SUFFIX = re.compile(r"(?:[A-Z0-9]+_)*")
 RESERVED_KEY_PREFIXES = ("ORCHESTRA_", "LANGCHAIN_", "LANGSMITH_")
+READINESS_CONNECT_TIMEOUT = 2
+READINESS_PROVIDER_DEADLINE = 3
 
 
-class CatalogTestRequest(BaseModel):
-    base_url: str = Field(alias="baseUrl")
-    credential_reference: str | None = Field(alias="credentialReference")
-    timeout_seconds: int = Field(alias="timeoutSeconds", ge=1, le=600)
+class CatalogTestRequest(ProviderConnectionRequest):
     model_key: str | None = Field(alias="modelKey", min_length=1, max_length=200)
     model_type: Literal["CHAT", "EMBEDDING"] | None = Field(alias="modelType")
     adapter: Literal["nvidia", "openai-compatible"] | None = None
@@ -29,14 +54,166 @@ class CatalogTestRequest(BaseModel):
     test_max_output_tokens: int | None = Field(default=None, alias="testMaxOutputTokens", strict=True, ge=1, le=16)
 
 
-def require_service_token(authorization: Annotated[str | None, Header()] = None) -> None:
+class ReadinessProvider(ProviderConnectionRequest):
+    model_keys: list[str] = Field(alias="modelKeys")
+
+
+class ReadinessResponse(BaseModel):
+    status: Literal["ready", "unready"]
+    eligible_provider_count: int = Field(serialization_alias="eligibleProviderCount")
+
+
+READINESS_PROVIDERS = TypeAdapter(list[ReadinessProvider])
+CHAT_MODELS = TypeAdapter(list[ChatCatalogModel])
+generations = Generations()
+CorrelationId = Annotated[str, Header(alias="X-Correlation-Id", pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
+
+
+def require_service_token(authorization: Annotated[str | None, Header()] = None) -> str:
     token = os.getenv("ORCHESTRA_AI_SERVICE_TOKEN")
     if not token or not compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
         raise HTTPException(401, "Valid service credentials are required.")
+    return token
+
+
+ServiceToken = Annotated[str, Depends(require_service_token)]
+
+
+def load_chat_models(body: ChatRequest, token: str, correlation_id: str) -> list[ChatCatalogModel]:
+    lookup = {"modelIds": [str(candidate.model_id) for candidate in body.candidates]}
+    if body.service_restrictions.department_id is not None:
+        lookup["departmentId"] = str(body.service_restrictions.department_id)
+    raw = request_catalog(token, "/internal/v1/chat/models", correlation_id=correlation_id,
+                          body=lookup)
+    if raw is None:
+        raise ValueError("The chat catalog could not be loaded.")
+    return CHAT_MODELS.validate_json(raw)
+
+
+async def prepare_chat(body: ChatRequest, token: str, correlation_id: str) -> tuple[Generation, SelectedChat | None]:
+    if not body.candidates:
+        raise HTTPException(422, "At least one permitted chat model is required.")
+    generation = generations.start(body.request_id)
+    try:
+        try:
+            models = await asyncio.wait_for(asyncio.to_thread(load_chat_models, body, token, correlation_id),
+                                            timeout=READINESS_CONNECT_TIMEOUT)
+        except (OSError, HttpClientError, ValueError):
+            if generation.cancel_reason:
+                return generation, None
+            raise HTTPException(503, "The chat catalog is temporarily unavailable.") from None
+        if generation.cancel_reason:
+            return generation, None
+        return generation, select_chat(body, models, registered_endpoint)
+    except asyncio.CancelledError:
+        generation.cancel("client_disconnected")
+        generations.finish(generation)
+        raise
+    except Exception:
+        generations.active.pop(generation.request_id, None)
+        raise
+
+
+@app.post("/internal/chat")
+async def generate_chat(body: ChatRequest, response: Response, token: ServiceToken,
+                        correlation_id: CorrelationId) -> ChatResponse:
+    response.headers["X-Correlation-Id"] = correlation_id
+    generation, chat = await prepare_chat(body, token, correlation_id)
+    try:
+        return await complete_chat(generation, chat, response)
+    finally:
+        generations.finish(generation)
+
+
+@app.post("/internal/chat/stream", response_class=ChatStreamResponse)
+async def generate_chat_stream(body: ChatRequest, token: ServiceToken,
+                               correlation_id: CorrelationId) -> ChatStreamResponse:
+    generation, chat = await prepare_chat(body, token, correlation_id)
+    return ChatStreamResponse(stream_chat(generations, generation, chat), media_type="text/event-stream",
+                              headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+                                       "X-Correlation-Id": correlation_id})
+
+
+@app.post("/internal/requests/{requestId}/cancel", dependencies=[Depends(require_service_token)])
+async def cancel_chat(requestId: UUID, body: CancelChatRequest, response: Response,
+                      correlation_id: CorrelationId) -> CancelChatResponse:
+    response.headers["X-Correlation-Id"] = correlation_id
+    return generations.cancel(requestId, body.reason)
+
+
+@app.get("/health/live", dependencies=[Depends(require_service_token)])
+def liveness() -> dict[str, str]:
+    return {"status": "alive"}
+
+
+@app.get("/health/ready", responses={503: {"model": ReadinessResponse}})
+async def readiness(response: Response, token: Annotated[str, Depends(require_service_token)]) -> ReadinessResponse:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        providers = await asyncio.wait_for(asyncio.to_thread(load_readiness_providers, token),
+                                           timeout=READINESS_CONNECT_TIMEOUT)
+    except (OSError, HttpClientError, ValueError):
+        providers = []
+
+    eligible_count = 0
+    if providers:
+        tasks = [asyncio.create_task(asyncio.to_thread(provider_is_ready, provider)) for provider in providers]
+        try:
+            completed, _ = await asyncio.wait(tasks, timeout=READINESS_PROVIDER_DEADLINE)
+            eligible_count = sum(task.result() for task in completed)
+        finally:
+            for task in tasks:
+                task.cancel()
+
+    if eligible_count == 0:
+        response.status_code = 503
+        return ReadinessResponse(status="unready", eligible_provider_count=0)
+    return ReadinessResponse(status="ready", eligible_provider_count=eligible_count)
+
+
+def load_readiness_providers(token: str) -> list[ReadinessProvider]:
+    raw = request_catalog(token, "/internal/v1/readiness/providers")
+    return READINESS_PROVIDERS.validate_json(raw) if raw is not None else []
+
+
+def request_catalog(token: str, path: str, *, body: dict | None = None,
+                    correlation_id: str | None = None) -> bytes | None:
+    address = urlsplit(os.getenv("ORCHESTRA_API_BASE_URL", ""))
+    if (address.scheme not in ("http", "https") or not address.hostname or address.username is not None
+            or address.path not in ("", "/") or address.query or address.fragment):
+        return None
+
+    connection_type = HTTPSConnection if address.scheme == "https" else HTTPConnection
+    with closing(connection_type(address.hostname, address.port, timeout=READINESS_CONNECT_TIMEOUT)) as connection:
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        if correlation_id is not None:
+            headers["X-Correlation-Id"] = correlation_id
+        if body is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, body=json.dumps(body), headers=headers)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return None
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+
+    return raw if len(raw) <= MAX_RESPONSE_BYTES else None
+
+
+def provider_is_ready(provider: ReadinessProvider) -> bool:
+    try:
+        endpoint = registered_endpoint(provider, timeout_limit=READINESS_CONNECT_TIMEOUT)
+        models = endpoint.request_json("models").get("data")
+    except (HTTPException, ProviderError):
+        return False
+    return isinstance(models, list) and any(
+        isinstance(model, dict) and model.get("id") in provider.model_keys for model in models
+    )
 
 
 @app.get("/internal/v1/health/ready", status_code=204, dependencies=[Depends(require_service_token)])
-def readiness() -> Response:
+def maintenance_probe() -> Response:
     return Response(status_code=204)
 
 
@@ -61,7 +238,7 @@ def run_catalog_test(request: CatalogTestRequest) -> Response:
     return Response(status_code=204)
 
 
-def registered_endpoint(request: CatalogTestRequest) -> ProviderEndpoint:
+def registered_endpoint(request: ProviderConnectionRequest, *, timeout_limit: int = 600) -> ProviderEndpoint:
     base_url = request.base_url.rstrip("/")
     try:
         address = urlsplit(base_url)
@@ -73,7 +250,7 @@ def registered_endpoint(request: CatalogTestRequest) -> ProviderEndpoint:
         raise HTTPException(422, "The configured provider endpoint is invalid.")
 
     token = provider_key(request.credential_reference) if request.credential_reference is not None else None
-    return ProviderEndpoint(address, request.timeout_seconds, token)
+    return ProviderEndpoint(address, min(request.timeout_seconds, timeout_limit), token)
 
 
 def is_provider_key_reference(reference: str) -> bool:

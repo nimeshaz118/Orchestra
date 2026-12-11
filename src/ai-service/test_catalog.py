@@ -64,6 +64,62 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(client.get(path, headers={"Authorization": "Bearer internal-token"}).status_code, 204)
         self.connection.assert_not_called()
 
+    def test_liveness_checks_only_the_authenticated_python_process(self):
+        with patch("main.load_readiness_providers") as catalog, TestClient(app) as client:
+            self.assertEqual(client.get("/health/live").status_code, 401)
+            response = client.get("/health/live", headers={"Authorization": "Bearer internal-token"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"status": "alive"})
+        catalog.assert_not_called()
+        self.connection.assert_not_called()
+
+    def test_readiness_uses_catalog_and_keeps_ready_if_a_second_provider_works(self):
+        providers = [
+            {"baseUrl": CATALOG_URL, "credentialReference": "CATALOG_API_KEY", "timeoutSeconds": 5,
+             "modelKeys": ["primary-chat"]},
+            {"baseUrl": "https://backup.example.test/v1", "credentialReference": None, "timeoutSeconds": 5,
+             "modelKeys": ["backup-chat", "another-chat"]},
+        ]
+        headers = {"Authorization": "Bearer internal-token"}
+        with patch.dict(os.environ, {"ORCHESTRA_API_BASE_URL": "http://localhost:5000"}), \
+                patch("main.HTTPConnection") as catalog, TestClient(app) as client:
+            catalog_response = catalog.return_value.getresponse.return_value.__enter__.return_value
+            catalog_response.status = 200
+            catalog_response.read.return_value = json.dumps(providers).encode()
+            self.response.status = 503
+            backup = MagicMock(status=200)
+            backup.__enter__.return_value = backup
+            backup.read.return_value = b'{"data":[{"id":"backup-chat"},{"id":"another-chat"}]}'
+            backup_connection = MagicMock()
+            backup_connection.getresponse.return_value = backup
+            self.connection.side_effect = lambda host, *_args, **_kwargs: (
+                backup_connection if host == "backup.example.test" else self.connection.return_value
+            )
+
+            self.assertEqual(client.get("/health/ready").status_code, 401)
+            catalog.assert_not_called()
+            response = client.get("/health/ready", headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"status": "ready", "eligibleProviderCount": 1})
+            catalog.return_value.request.assert_called_once_with(
+                "GET", "/internal/v1/readiness/providers", headers={"Accept": "application/json", **headers}
+            )
+            backup_connection.request.assert_called_once_with("GET", "/v1/models", None, {
+                "Accept": "application/json",
+            })
+
+            backup.read.return_value = b'{"data":[{"id":"unapproved-model"}]}'
+            response = client.get("/health/ready", headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json(), {"status": "unready", "eligibleProviderCount": 0})
+
+    def test_readiness_is_unavailable_without_catalog_configuration(self):
+        with patch.dict(os.environ, {"ORCHESTRA_API_BASE_URL": ""}), TestClient(app) as client:
+            response = client.get("/health/ready", headers={"Authorization": "Bearer internal-token"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "unready", "eligibleProviderCount": 0})
+        self.connection.assert_not_called()
+
     def test_provider_probe_fetches_models(self):
         self.response.read.return_value = b'{"data": []}'
         self.assertEqual(run_catalog_test(self.request()).status_code, 204)
@@ -202,8 +258,9 @@ class PublicHTTPSConnectionTests(unittest.TestCase):
                 resolve.assert_called_once_with("provider.example.test", 443, type=socket.SOCK_STREAM)
                 create_socket.return_value.connect.assert_called_once_with(address)
                 context.return_value.wrap_socket.assert_called_once_with(
-                    create_socket.return_value, server_hostname="provider.example.test"
+                    create_socket.return_value, server_hostname="provider.example.test", do_handshake_on_connect=False
                 )
+                context.return_value.wrap_socket.return_value.do_handshake.assert_called_once_with()
 
 
 if __name__ == "__main__":
