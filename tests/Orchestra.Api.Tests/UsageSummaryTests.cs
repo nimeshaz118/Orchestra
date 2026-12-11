@@ -2,8 +2,10 @@ using System.Net;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Orchestra.Api.Common;
 using Orchestra.Api.Data;
 using Orchestra.Api.Models.Entities;
+using Orchestra.Api.Modules.Usage;
 using Xunit;
 
 namespace Orchestra.Api.Tests;
@@ -11,7 +13,7 @@ namespace Orchestra.Api.Tests;
 public sealed class UsageSummaryTests
 {
     [Fact]
-    public async Task User_gets_only_their_usage_with_credit_states_and_model_totals()
+    public async Task User_gets_only_their_usage_in_summary_and_by_model()
     {
         await using var host = new ApiHost();
         var departmentId = await host.SeedDepartmentAsync("Usage department", "ACTIVE");
@@ -90,6 +92,20 @@ public sealed class UsageSummaryTests
         var secondModelUsage = Assert.Single(summary.ModelUsage, item => item.ModelId == secondModelId);
         Assert.Equal(2, secondModelUsage.RequestCount);
         Assert.Equal(0m, secondModelUsage.ConfirmedCredits);
+
+        using var byModelResponse = await client.GetAsync(
+            "/api/v1/usage/by-model?from=2026-12-01&to=2026-12-31");
+        Assert.Equal(HttpStatusCode.OK, byModelResponse.StatusCode);
+        var byModel = await byModelResponse.Content.ReadFromJsonAsync<UsageByModelDto>();
+        Assert.NotNull(byModel);
+        Assert.Equal(new UsagePeriodDto(new DateOnly(2026, 12, 1), new DateOnly(2026, 12, 31)), byModel.Period);
+        var item = Assert.Single(byModel.Items);
+        Assert.Equal(firstModelId, item.ModelId);
+        Assert.Equal(1, item.RequestCount);
+        Assert.Equal(10L, item.InputTokens);
+        Assert.Equal(5L, item.OutputTokens);
+        Assert.Equal(12m, item.ConfirmedCreditsConsumed);
+        Assert.Equal(12m, byModel.TotalConfirmedCredits);
     }
 
     [Fact]
@@ -127,6 +143,82 @@ public sealed class UsageSummaryTests
             "/api/v1/usage/summary?from=2026-12-01&to=2026-12-31");
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("day", "2026-11-29", 1, 4)]
+    [InlineData("week", "2026-11-23", 1, 2)]
+    [InlineData("month", "2026-11-01", 2, 2)]
+    public async Task Usage_timeseries_groups_only_the_callers_requests(
+        string interval, string firstPeriodStart, int firstRequestCount, int pointCount)
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Usage charts", "ACTIVE");
+        const string email = "usage-chart@example.test";
+        const string otherEmail = "other-usage-chart@example.test";
+        await host.SeedUserAsync(email, "USER", departmentId);
+        await host.SeedUserAsync(otherEmail, "USER", departmentId);
+        var modelId = await host.SeedModelAsync("ACTIVE");
+
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OrchestraDbContext>();
+            var users = await db.AppUsers.Where(user => user.Email == email || user.Email == otherEmail)
+                .ToDictionaryAsync(user => user.Email, user => user.UserId);
+            var own = NewConversation(users[email], departmentId);
+            var other = NewConversation(users[otherEmail], departmentId);
+            db.Conversations.AddRange(own, other);
+
+            var confirmed = NewRequest(own, modelId, "COMPLETED", Utc(1).Date.AddDays(-2));
+            var estimated = NewRequest(own, modelId, "COMPLETED", Utc(1).AddDays(-1));
+            var failed = NewRequest(own, modelId, "FAILED", Utc(1));
+            var outOfRange = NewRequest(own, modelId, "COMPLETED", Utc(3).Date);
+            var otherUser = NewRequest(other, modelId, "COMPLETED", Utc(1));
+            db.AiRequests.AddRange(confirmed, estimated, failed, outOfRange, otherUser);
+            db.UsageRecords.AddRange(
+                NewUsage(confirmed, 2m, estimated: false),
+                NewUsage(estimated, 20m, estimated: true),
+                NewUsage(outOfRange, 50m, estimated: false),
+                NewUsage(otherUser, 100m, estimated: false));
+            await db.SaveChangesAsync();
+        }
+
+        using var client = await host.LoginClientAsync(email);
+        using var response = await client.GetAsync(
+            $"/api/v1/usage/timeseries?from=2026-11-29&to=2026-12-02&interval={interval}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var series = await response.Content.ReadFromJsonAsync<UsageTimeSeriesDto>();
+        Assert.NotNull(series);
+        Assert.Equal(interval, series.Interval);
+        Assert.Equal(pointCount, series.Points.Count);
+        Assert.Equal(firstPeriodStart, series.Points[0].PeriodStart.ToString("yyyy-MM-dd"));
+        Assert.Equal(firstRequestCount, series.Points[0].RequestCount);
+        Assert.Equal(2m, series.Points[0].ConfirmedCreditsConsumed);
+        Assert.Equal(3, series.Points.Sum(point => point.RequestCount));
+        Assert.Equal(2m, series.Points.Sum(point => point.ConfirmedCreditsConsumed));
+        if (interval == "day")
+            Assert.Equal(new UsageTimeSeriesPointDto(new DateOnly(2026, 12, 2), 0, 0m), series.Points[^1]);
+    }
+
+    [Theory]
+    [InlineData("from=2026-12-02&to=2026-12-01&interval=day", "INVALID_DATE_RANGE")]
+    [InlineData("from=2026-01-01&to=2027-01-02&interval=day", "INVALID_DATE_RANGE")]
+    [InlineData("from=2026-12-01&to=2026-12-02", "INVALID_INTERVAL")]
+    [InlineData("from=2026-12-01&to=2026-12-02&interval=hour", "INVALID_INTERVAL")]
+    public async Task Usage_timeseries_rejects_invalid_date_ranges_and_intervals(
+        string query, string expectedCode)
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Usage chart validation", "ACTIVE");
+        await host.SeedUserAsync("chart-validation@example.test", "USER", departmentId);
+        using var client = await host.LoginClientAsync("chart-validation@example.test");
+
+        using var response = await client.GetAsync($"/api/v1/usage/timeseries?{query}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<ApiError>();
+        Assert.Equal(expectedCode, error?.Code);
     }
 
     private static DateTime Utc(int day) =>

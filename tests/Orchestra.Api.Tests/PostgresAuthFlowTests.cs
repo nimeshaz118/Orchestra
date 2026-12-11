@@ -4,12 +4,14 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Orchestra.Api.Common;
+using Orchestra.Api.Data;
 using Orchestra.Api.Modules.Auth;
 using Orchestra.Api.Modules.Catalog;
 using Orchestra.Api.Modules.Departments;
@@ -17,6 +19,7 @@ using Orchestra.Api.Modules.Domains;
 using Orchestra.Api.Modules.FeatureFlags;
 using Orchestra.Api.Modules.Maintenance;
 using Orchestra.Api.Modules.Providers;
+using Orchestra.Api.Modules.Usage;
 using Orchestra.Api.Modules.Users;
 using Xunit;
 
@@ -900,6 +903,76 @@ public sealed class PostgresAuthFlowTests
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/v1/me")).StatusCode);
         });
 
+    [PostgresFact]
+    [Trait("Category", "PostgreSQL")]
+    public Task Usage_procedures_return_utc_buckets_and_finalized_model_totals() => WithDatabaseAsync(async connection =>
+    {
+        var userId = Guid.NewGuid();
+        await using (var database = new NpgsqlConnection(connection))
+        {
+            await database.OpenAsync();
+            await using var seed = new NpgsqlCommand("""
+                WITH department AS (
+                    INSERT INTO ai_orchestration.department (department_name)
+                    VALUES ('Usage charts')
+                    RETURNING department_id
+                ), app_user AS (
+                    INSERT INTO ai_orchestration.app_user
+                        (user_id, email, password_hash, role_code, department_id, first_name, last_name, status)
+                    SELECT $1, 'chart@example.test', 'unused', 'USER', department_id, 'Chart', 'User', 'ACTIVE'
+                    FROM department
+                    RETURNING user_id, department_id
+                ), conversation AS (
+                    INSERT INTO ai_orchestration.conversation (user_id, department_id)
+                    SELECT user_id, department_id FROM app_user
+                    RETURNING conversation_id
+                ), provider AS (
+                    INSERT INTO ai_orchestration.ai_provider (provider_name, base_url)
+                    VALUES ('Chart provider', 'https://provider.example.test')
+                    RETURNING provider_id
+                ), model AS (
+                    INSERT INTO ai_orchestration.ai_model (provider_id, provider_model_key, display_name)
+                    SELECT provider_id, 'chart-model', 'Chart model' FROM provider
+                    RETURNING model_id
+                ), request AS (
+                    INSERT INTO ai_orchestration.ai_request
+                        (conversation_id, selected_model_id, idempotency_key, prompt_text, requested_at)
+                    SELECT conversation_id, model_id, 'chart-request', 'Test',
+                           '2026-11-30 00:30:00+01'::timestamptz
+                    FROM conversation CROSS JOIN model
+                    RETURNING request_id
+                )
+                INSERT INTO ai_orchestration.usage_record
+                    (request_id, credits_consumed, input_tokens, output_tokens, settlement_status)
+                SELECT request_id, 3.25, 13, 8, 'SETTLED' FROM request;
+                """, database);
+            seed.Parameters.Add(new NpgsqlParameter { Value = userId });
+            await seed.ExecuteNonQueryAsync();
+        }
+
+        var options = new DbContextOptionsBuilder<OrchestraDbContext>().UseNpgsql(connection).Options;
+        await using var db = new OrchestraDbContext(options);
+        var service = new UsageSummaryService(db);
+
+        var series = await service.GetTimeSeriesAsync(
+            userId, new DateOnly(2026, 11, 29), new DateOnly(2026, 11, 30), "week", default);
+
+        Assert.Equal("week", series.Interval);
+        Assert.Collection(series.Points,
+            point => Assert.Equal(new UsageTimeSeriesPointDto(new DateOnly(2026, 11, 23), 1, 3.25m), point),
+            point => Assert.Equal(new UsageTimeSeriesPointDto(new DateOnly(2026, 11, 30), 0, 0m), point));
+
+        var byModel = await service.GetByModelAsync(
+            userId, new DateOnly(2026, 11, 29), new DateOnly(2026, 11, 30), default);
+        var item = Assert.Single(byModel.Items);
+        Assert.Equal("Chart model", item.ModelName);
+        Assert.Equal(1, item.RequestCount);
+        Assert.Equal(13L, item.InputTokens);
+        Assert.Equal(8L, item.OutputTokens);
+        Assert.Equal(3.25m, item.ConfirmedCreditsConsumed);
+        Assert.Equal(3.25m, byModel.TotalConfirmedCredits);
+    });
+
     private static async Task WithDatabaseAsync(Func<string, Task> test)
     {
         var source = Environment.GetEnvironmentVariable("ORCHESTRA_TEST_ADMIN_CONNECTION") ??
@@ -936,7 +1009,8 @@ public sealed class PostgresAuthFlowTests
                     Path.Combine(migrations, "007_routing_policy_patch_and_deleted_reads.sql"),
                     Path.Combine(migrations, "008_routing_policy_read_shape.sql"),
                     Path.Combine(migrations, "009_routing_policy_uniqueness_and_reads.sql"),
-                    Path.Combine(migrations, "010_routing_policy_delete_feedback.sql") })
+                    Path.Combine(migrations, "010_routing_policy_delete_feedback.sql"),
+                    Path.Combine(migrations, "013_usage_timeseries.sql") })
                 {
                     await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(file), database);
                     await apply.ExecuteNonQueryAsync();

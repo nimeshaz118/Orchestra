@@ -28,6 +28,132 @@ public sealed class UsageSummaryService(OrchestraDbContext db)
             userId, periodFrom, periodTo, fromUtc, toExclusiveUtc, ct);
     }
 
+    public async Task<UsageTimeSeriesDto> GetTimeSeriesAsync(
+        Guid userId, DateOnly? from, DateOnly? to, string? interval, CancellationToken ct)
+    {
+        var (periodFrom, periodTo) = ValidatePeriod(from, to, "INVALID_DATE_RANGE");
+        if (interval is not ("day" or "week" or "month"))
+            throw new ApiException(400, "INVALID_INTERVAL", "The interval must be day, week, or month.",
+                new Dictionary<string, string[]> { ["interval"] = ["Use day, week, or month."] });
+
+        var fromUtc = periodFrom.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+        var toExclusiveUtc = periodTo.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+        var populated = db.Database.IsNpgsql()
+            ? await db.ReadProcedureAsync(
+                "CALL ai_orchestration.api_get_personal_usage_timeseries($1, $2, $3, $4, 'api_rows')",
+                row => new UsageTimeSeriesPointDto(
+                    row.GetFieldValue<DateOnly>(0), row.GetInt32(1), row.GetDecimal(2)),
+                ct, userId, fromUtc, toExclusiveUtc, interval)
+            : await GetTimeSeriesFromEntitiesAsync(userId, fromUtc, toExclusiveUtc, interval, ct);
+        var pointsByStart = populated.ToDictionary(point => point.PeriodStart);
+
+        var points = new List<UsageTimeSeriesPointDto>();
+        var start = GetPeriodStart(periodFrom, interval);
+        var last = GetPeriodStart(periodTo, interval);
+        while (true)
+        {
+            points.Add(pointsByStart.GetValueOrDefault(start) ?? new UsageTimeSeriesPointDto(start, 0, 0m));
+            if (start == last)
+                break;
+
+            start = interval switch
+            {
+                "month" => start.AddMonths(1),
+                "week" => start.AddDays(7),
+                _ => start.AddDays(1)
+            };
+        }
+
+        return new UsageTimeSeriesDto(interval, points);
+    }
+
+    public async Task<UsageByModelDto> GetByModelAsync(
+        Guid userId, DateOnly? from, DateOnly? to, CancellationToken ct)
+    {
+        var (periodFrom, periodTo) = ValidatePeriod(from, to, "INVALID_DATE_RANGE");
+        var fromUtc = periodFrom.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+        var toExclusiveUtc = periodTo.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+
+        var items = db.Database.IsNpgsql()
+            ? await db.ReadProcedureAsync(
+                "CALL ai_orchestration.api_get_personal_usage_by_model($1, $2, $3, 'api_rows')",
+                row => new UsageByModelItemDto(
+                    row.GetGuid(0), row.GetString(1), row.GetInt32(2),
+                    row.GetInt64(3), row.GetInt64(4), row.GetDecimal(5)),
+                ct, userId, fromUtc, toExclusiveUtc)
+            : await GetByModelFromEntitiesAsync(userId, fromUtc, toExclusiveUtc, ct);
+
+        return new UsageByModelDto(
+            new UsagePeriodDto(periodFrom, periodTo),
+            items.OrderBy(item => item.ModelName, StringComparer.Ordinal)
+                .ThenBy(item => item.ModelId)
+                .ToList(),
+            items.Sum(item => item.ConfirmedCreditsConsumed));
+    }
+
+    private Task<List<UsageByModelItemDto>> GetByModelFromEntitiesAsync(
+        Guid userId, DateTime fromUtc, DateTime toExclusiveUtc, CancellationToken ct) =>
+        (from request in PersonalRequests(userId, fromUtc, toExclusiveUtc)
+         join model in db.AiModels.AsNoTracking()
+             on request.SelectedModelId equals (Guid?)model.ModelId
+         join usage in ConfirmedUsage() on request.RequestId equals usage.RequestId
+         group usage by new { model.ModelId, model.DisplayName } into modelUsage
+         select new UsageByModelItemDto(
+             modelUsage.Key.ModelId,
+             modelUsage.Key.DisplayName,
+             modelUsage.Count(),
+             modelUsage.Sum(usage => (long)usage.InputTokens),
+             modelUsage.Sum(usage => (long)usage.OutputTokens),
+             modelUsage.Sum(usage => usage.CreditsConsumed)))
+        .ToListAsync(ct);
+
+    private IQueryable<AiRequest> PersonalRequests(Guid userId, DateTime fromUtc, DateTime toExclusiveUtc) =>
+        from request in db.AiRequests.AsNoTracking()
+        join conversation in db.Conversations.AsNoTracking()
+            on request.ConversationId equals conversation.ConversationId
+        join user in db.AppUsers.AsNoTracking()
+            on conversation.UserId equals user.UserId
+        where user.UserId == userId &&
+              user.RoleCode == "USER" &&
+              user.Status == "ACTIVE" &&
+              user.DeletedAt == null &&
+              request.RequestedAt >= fromUtc &&
+              request.RequestedAt < toExclusiveUtc
+        select request;
+
+    private IQueryable<UsageRecord> ConfirmedUsage() => db.UsageRecords.AsNoTracking()
+        .Where(usage => usage.SettlementStatus == "SETTLED" && !usage.IsEstimated);
+
+    private async Task<List<UsageTimeSeriesPointDto>> GetTimeSeriesFromEntitiesAsync(
+        Guid userId, DateTime fromUtc, DateTime toExclusiveUtc, string interval, CancellationToken ct)
+    {
+        var requests = await (
+            from request in PersonalRequests(userId, fromUtc, toExclusiveUtc)
+            join confirmed in ConfirmedUsage()
+                on request.RequestId equals confirmed.RequestId into confirmedUsage
+            from usage in confirmedUsage.DefaultIfEmpty()
+            select new
+            {
+                request.RequestedAt,
+                ConfirmedCredits = usage == null ? 0m : usage.CreditsConsumed
+            })
+            .ToListAsync(ct);
+
+        return requests
+            .GroupBy(request => GetPeriodStart(DateOnly.FromDateTime(request.RequestedAt), interval))
+            .Select(group => new UsageTimeSeriesPointDto(
+                group.Key, group.Count(), group.Sum(request => request.ConfirmedCredits)))
+            .ToList();
+    }
+
+    private static DateOnly GetPeriodStart(DateOnly date, string interval) => interval switch
+    {
+        "month" => new DateOnly(date.Year, date.Month, 1),
+        // DateOnly.DayNumber starts at zero on Monday, 0001-01-01.
+        "week" => date.AddDays(-(date.DayNumber % 7)),
+        _ => date
+    };
+
     private async Task<UsageSummaryDto> GetSummaryFromEntitiesAsync(
         Guid userId, DateOnly from, DateOnly to, DateTime fromUtc,
         DateTime toExclusiveUtc, CancellationToken ct)
@@ -117,7 +243,7 @@ public sealed class UsageSummaryService(OrchestraDbContext db)
     }
 
     private static (DateOnly From, DateOnly To) ValidatePeriod(
-        DateOnly? from, DateOnly? to)
+        DateOnly? from, DateOnly? to, string errorCode = "INVALID_USAGE_PERIOD")
     {
         var errors = new Dictionary<string, string[]>();
         if (!from.HasValue)
@@ -138,7 +264,7 @@ public sealed class UsageSummaryService(OrchestraDbContext db)
 
         if (errors.Count > 0)
             throw new ApiException(
-                400, "INVALID_USAGE_PERIOD", "The usage date range is invalid.", errors);
+                400, errorCode, "The usage date range is invalid.", errors);
 
         return (from!.Value, to!.Value);
     }

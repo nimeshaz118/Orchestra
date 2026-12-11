@@ -23,6 +23,8 @@ For an upgrade from the earlier dedicated-table implementation, stop the API bef
 17. [`011_credit_summary.sql`](migrations/011_credit_summary.sql) installs the user-scoped credit summary, transaction, and personal usage summary read procedures.
 18. [`012_notification_dismissal_and_ai_cancellation.sql`](migrations/012_notification_dismissal_and_ai_cancellation.sql) adds notification dismissal and AI request cancellation tracking, and installs the user-scoped notification inbox read procedure.
 
+19. [`013_usage_timeseries.sql`](migrations/013_usage_timeseries.sql) installs the personal usage time series and usage by model read procedures.
+
 For an existing database with the superseded draft table and procedures, run `005_platform_setting_apply_flag.sql` to remove them; any rows still in the draft table are discarded, while platform setting rows are preserved. Docker Compose runs the current setup scripts when it initializes an empty volume. For an existing database or Docker volume, apply missing scripts in order using pgAdmin or `psql` before starting the updated API. If you already ran the one-off SQL to remove drafts and add `is_applied`, still apply this migration: it safely repeats those schema steps and also updates the stored procedures. Existing settings remain applied; newly created settings default to unapplied.
 
 16. [`011_credit_request_user_accounts_and_review.sql`](migrations/011_credit_request_user_accounts_and_review.sql) adds user-scoped credit accounts and installs the atomic credit-request review/allocation procedure.

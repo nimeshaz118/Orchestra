@@ -20,3 +20,27 @@ public sealed record UsageSummaryDto(
     decimal ReservedCredits,
     decimal UncertainCredits,
     IReadOnlyList<ModelUsageSummaryDto> ModelUsage);
+
+/// <summary>Contains the signed-in user's usage grouped by UTC calendar period.</summary>
+public sealed record UsageTimeSeriesDto(
+    string Interval,
+    IReadOnlyList<UsageTimeSeriesPointDto> Points);
+
+public sealed record UsageTimeSeriesPointDto(
+    DateOnly PeriodStart,
+    int RequestCount,
+    decimal ConfirmedCreditsConsumed);
+
+/// <summary>Contains the signed-in user's finalized usage by model.</summary>
+public sealed record UsageByModelDto(
+    UsagePeriodDto Period,
+    IReadOnlyList<UsageByModelItemDto> Items,
+    decimal TotalConfirmedCredits);
+
+public sealed record UsageByModelItemDto(
+    Guid ModelId,
+    string ModelName,
+    int RequestCount,
+    long InputTokens,
+    long OutputTokens,
+    decimal ConfirmedCreditsConsumed);
