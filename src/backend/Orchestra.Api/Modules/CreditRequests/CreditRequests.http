@@ -17,6 +17,10 @@ Content-Type: application/json
 GET {{baseUrl}}/api/v1/credit-requests?status=PENDING
 Authorization: Bearer {{adminToken}}
 
+### Delete your own pending credit request as a user
+DELETE {{baseUrl}}/api/v1/credit-requests/{{creditRequestId}}
+Authorization: Bearer {{userToken}}
+
 ### Approve a pending request and allocate its credits to the requester
 POST {{baseUrl}}/api/v1/credit-requests/{{creditRequestId}}/approve
 Authorization: Bearer {{adminToken}}

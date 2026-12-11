@@ -21,6 +21,14 @@ public sealed class CreditRequestsController(CreditRequestsService creditRequest
         => Ok(await creditRequests.GetAsync(User.GetUserId(), requestId, CanViewAllRequests(), ct));
 
     [Authorize(Roles = "USER")]
+    [HttpDelete("{requestId:guid}")]
+    public async Task<IActionResult> DeletePending(Guid requestId, CancellationToken ct)
+    {
+        await creditRequests.DeletePendingAsync(User.GetUserId(), requestId, ct);
+        return NoContent();
+    }
+
+    [Authorize(Roles = "USER")]
     [HttpPatch("{requestId:guid}")]
     public async Task<ActionResult<CreditRequestDto>> UpdatePending(
         Guid requestId, UpdateCreditRequestRequest request, CancellationToken ct)

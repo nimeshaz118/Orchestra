@@ -72,6 +72,29 @@ public sealed class CreditRequestsService(OrchestraDbContext db)
             : ToDto(request);
     }
 
+    public async Task DeletePendingAsync(Guid userId, Guid requestId, CancellationToken ct)
+    {
+        var creditRequest = await db.AdditionalCreditRequests.SingleOrDefaultAsync(
+                item => item.AdditionalCreditRequestId == requestId &&
+                        item.RequestedByUserId == userId, ct)
+            ?? throw CreditRequestNotFound();
+
+        if (creditRequest.Status != "PENDING")
+            throw new ApiException(
+                409, "CREDIT_REQUEST_NOT_DELETABLE", "Only pending credit requests can be deleted.");
+
+        db.AdditionalCreditRequests.Remove(creditRequest);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            throw new ApiException(
+                409, "CREDIT_REQUEST_NOT_DELETABLE", "Only pending credit requests can be deleted.");
+        }
+    }
+
     public async Task<CreditRequestDto> UpdatePendingAsync(
         Guid userId, Guid requestId, UpdateCreditRequestRequest update, CancellationToken ct)
     {

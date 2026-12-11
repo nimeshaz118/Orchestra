@@ -97,6 +97,53 @@ public sealed class CreditRequestTests
     }
 
     [Fact]
+    public async Task User_can_delete_only_their_own_pending_credit_request()
+    {
+        await using var host = new ApiHost();
+        var departmentId = await host.SeedDepartmentAsync("Engineering", "ACTIVE");
+        await host.SeedUserAsync("requester@example.test", "USER", departmentId);
+        await host.SeedUserAsync("other@example.test", "USER", departmentId);
+        await host.SeedUserAsync("admin@example.test", "ADMIN");
+        var client = await host.LoginClientAsync("requester@example.test");
+        var otherClient = await host.LoginClientAsync("other@example.test");
+        var adminClient = await host.LoginClientAsync("admin@example.test");
+        var pendingRequestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "PENDING", new DateTime(2025, 1, 2, 0, 0, 0, DateTimeKind.Utc));
+        var approvedRequestId = await SeedCreditRequestAsync(host, "requester@example.test", departmentId,
+            "APPROVED", new DateTime(2025, 1, 3, 0, 0, 0, DateTimeKind.Utc));
+        var otherRequestId = await SeedCreditRequestAsync(host, "other@example.test", departmentId,
+            "PENDING", new DateTime(2025, 1, 4, 0, 0, 0, DateTimeKind.Utc));
+
+        var denied = await adminClient.DeleteAsync($"/api/v1/credit-requests/{pendingRequestId}");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        var otherOwner = await client.DeleteAsync($"/api/v1/credit-requests/{otherRequestId}");
+        Assert.Equal(HttpStatusCode.NotFound, otherOwner.StatusCode);
+
+        var missing = await client.DeleteAsync($"/api/v1/credit-requests/{Guid.NewGuid()}");
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal("CREDIT_REQUEST_NOT_FOUND",
+            (await missing.Content.ReadFromJsonAsync<ApiError>())?.Code);
+
+        var finalized = await client.DeleteAsync($"/api/v1/credit-requests/{approvedRequestId}");
+        Assert.Equal(HttpStatusCode.Conflict, finalized.StatusCode);
+        Assert.Equal("CREDIT_REQUEST_NOT_DELETABLE",
+            (await finalized.Content.ReadFromJsonAsync<ApiError>())?.Code);
+
+        var deleted = await client.DeleteAsync($"/api/v1/credit-requests/{pendingRequestId}");
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OrchestraDbContext>();
+        Assert.False(await db.AdditionalCreditRequests
+            .AnyAsync(item => item.AdditionalCreditRequestId == pendingRequestId));
+        Assert.True(await db.AdditionalCreditRequests
+            .AnyAsync(item => item.AdditionalCreditRequestId == otherRequestId));
+        Assert.True(await db.AdditionalCreditRequests
+            .AnyAsync(item => item.AdditionalCreditRequestId == approvedRequestId));
+    }
+
+    [Fact]
     public async Task Credit_request_pending_update_rejects_finalized_or_invalid_requests()
     {
         await using var host = new ApiHost();
