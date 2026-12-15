@@ -27,6 +27,7 @@ services:
       - ./infrastructure/database/migrations/008_routing_policy_read_shape.sql:/docker-entrypoint-initdb.d/008_routing_policy_read_shape.sql:ro
       - ./infrastructure/database/migrations/009_routing_policy_uniqueness_and_reads.sql:/docker-entrypoint-initdb.d/009_routing_policy_uniqueness_and_reads.sql:ro
       - ./infrastructure/database/migrations/010_routing_policy_delete_feedback.sql:/docker-entrypoint-initdb.d/010_routing_policy_delete_feedback.sql:ro
+      - ./infrastructure/database/migrations/013_usage_timeseries.sql:/docker-entrypoint-initdb.d/013_usage_timeseries.sql:ro
 
 volumes:
   postgres_data:

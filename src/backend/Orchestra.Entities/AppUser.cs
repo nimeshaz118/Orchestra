@@ -75,6 +75,8 @@ public partial class AppUser
 
     public virtual ICollection<Conversation> Conversations { get; set; } = new List<Conversation>();
 
+    public virtual CreditAccount? CreditAccount { get; set; }
+
     public virtual AppUser? CreatedByUser { get; set; }
 
     public virtual ICollection<CreditLedgerEntry> CreditLedgerEntries { get; set; } = new List<CreditLedgerEntry>();

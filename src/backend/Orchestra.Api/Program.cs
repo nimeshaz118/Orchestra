@@ -12,6 +12,8 @@ using Orchestra.Api.Data;
 using Orchestra.Api.Models.Entities;
 using Orchestra.Api.Modules.Auth;
 using Orchestra.Api.Modules.Catalog;
+using Orchestra.Api.Modules.CreditRequests;
+using Orchestra.Api.Modules.Credits;
 using Orchestra.Api.Modules.Departments;
 using Orchestra.Api.Modules.FeatureFlags;
 using Orchestra.Api.Modules.Maintenance;
@@ -27,6 +29,7 @@ using Orchestra.Api.Modules.Models;
 using Orchestra.Api.Modules.Conversations;
 using Orchestra.Api.Modules.Notifications;
 using Orchestra.Api.Modules.AiRequests;
+using Orchestra.Api.Modules.Usage;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton(provider =>
@@ -48,6 +51,7 @@ builder.Services.AddScoped<SessionValidator>();
 builder.Services.AddScoped<MeService>();
 builder.Services.AddScoped<AvatarService>();
 builder.Services.AddScoped<DepartmentsService>();
+builder.Services.AddScoped<CreditRequestsService>();
 builder.Services.AddScoped<PlatformSettingsService>();
 builder.Services.AddScoped<FeatureFlagsService>();
 builder.Services.AddScoped<UserPreferenceService>();
@@ -72,6 +76,8 @@ builder.Services.AddHttpClient("private-ai", client =>
 });
 builder.Services.AddHttpClient<ChatExecutionService>("private-ai");
 builder.Services.AddHttpClient<AiRequestsService>("private-ai");
+builder.Services.AddScoped<CreditsService>();
+builder.Services.AddScoped<UsageSummaryService>();
 builder.Services.AddSingleton<CodeService>();
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddScoped<RevokeSessionUseCase>();

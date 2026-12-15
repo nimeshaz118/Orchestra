@@ -29,6 +29,8 @@ public partial class AdditionalCreditRequest
 
     public virtual Department Department { get; set; } = null!;
 
+    public virtual ICollection<CreditLedgerEntry> CreditLedgerEntries { get; set; } = new List<CreditLedgerEntry>();
+
     public virtual AppUser RequestedByUser { get; set; } = null!;
 
     public virtual AppUser? ReviewedByUser { get; set; }

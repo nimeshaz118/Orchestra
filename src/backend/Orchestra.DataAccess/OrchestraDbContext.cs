@@ -101,7 +101,8 @@ public partial class OrchestraDbContext : DbContext
                 .HasColumnName("status");
             entity.Property(e => e.UpdatedAt)
                 .HasDefaultValueSql("now()")
-                .HasColumnName("updated_at");
+                .HasColumnName("updated_at")
+                .IsConcurrencyToken();
 
             entity.HasOne(d => d.Department).WithMany(p => p.AdditionalCreditRequests)
                 .HasForeignKey(d => d.DepartmentId)
@@ -577,6 +578,10 @@ public partial class OrchestraDbContext : DbContext
                 .IsUnique()
                 .HasFilter("((scope_type)::text = 'DEPARTMENT'::text)");
 
+            entity.HasIndex(e => e.UserId, "ux_one_credit_account_per_user")
+                .IsUnique()
+                .HasFilter("((scope_type)::text = 'USER'::text)");
+
             entity.Property(e => e.CreditAccountId)
                 .HasDefaultValueSql("gen_random_uuid()")
                 .HasColumnName("credit_account_id");
@@ -587,6 +592,7 @@ public partial class OrchestraDbContext : DbContext
                 .HasDefaultValueSql("now()")
                 .HasColumnName("created_at");
             entity.Property(e => e.DepartmentId).HasColumnName("department_id");
+            entity.Property(e => e.UserId).HasColumnName("user_id");
             entity.Property(e => e.ReservedCredits)
                 .HasPrecision(20, 8)
                 .HasColumnName("reserved_credits");
@@ -601,6 +607,10 @@ public partial class OrchestraDbContext : DbContext
             entity.HasOne(d => d.Department).WithOne(p => p.CreditAccount)
                 .HasForeignKey<CreditAccount>(d => d.DepartmentId)
                 .HasConstraintName("credit_account_department_id_fkey");
+
+            entity.HasOne(d => d.User).WithOne(p => p.CreditAccount)
+                .HasForeignKey<CreditAccount>(d => d.UserId)
+                .HasConstraintName("credit_account_user_id_fkey");
         });
 
         modelBuilder.Entity<CreditLedgerEntry>(entity =>
@@ -614,6 +624,10 @@ public partial class OrchestraDbContext : DbContext
             entity.HasIndex(e => new { e.CreditAccountId, e.CreatedAt }, "ix_credit_ledger_account_created").IsDescending(false, true);
 
             entity.HasIndex(e => e.RequestId, "ix_credit_ledger_request").HasFilter("(request_id IS NOT NULL)");
+
+            entity.HasIndex(e => e.CreditRequestId, "ux_credit_ledger_credit_request_allocation")
+                .IsUnique()
+                .HasFilter("((credit_request_id IS NOT NULL) AND ((entry_type)::text = 'ALLOCATION'::text))");
 
             entity.Property(e => e.LedgerEntryId)
                 .HasDefaultValueSql("gen_random_uuid()")
@@ -632,6 +646,7 @@ public partial class OrchestraDbContext : DbContext
                 .HasDefaultValueSql("now()")
                 .HasColumnName("created_at");
             entity.Property(e => e.CreditAccountId).HasColumnName("credit_account_id");
+            entity.Property(e => e.CreditRequestId).HasColumnName("credit_request_id");
             entity.Property(e => e.Description).HasColumnName("description");
             entity.Property(e => e.EntryType)
                 .HasMaxLength(30)
@@ -653,6 +668,10 @@ public partial class OrchestraDbContext : DbContext
                 .HasForeignKey(d => d.CreditAccountId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("credit_ledger_entry_credit_account_id_fkey");
+
+            entity.HasOne(d => d.CreditRequest).WithMany(p => p.CreditLedgerEntries)
+                .HasForeignKey(d => d.CreditRequestId)
+                .HasConstraintName("credit_ledger_entry_credit_request_id_fkey");
 
             entity.HasOne(d => d.PerformedByUser).WithMany(p => p.CreditLedgerEntries)
                 .HasForeignKey(d => d.PerformedByUserId)

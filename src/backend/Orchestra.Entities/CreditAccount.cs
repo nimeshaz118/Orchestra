@@ -11,6 +11,8 @@ public partial class CreditAccount
 
     public Guid? DepartmentId { get; set; }
 
+    public Guid? UserId { get; set; }
+
     public decimal AvailableCredits { get; set; }
 
     public decimal ReservedCredits { get; set; }
@@ -24,4 +26,6 @@ public partial class CreditAccount
     public virtual ICollection<CreditLedgerEntry> CreditLedgerEntries { get; set; } = new List<CreditLedgerEntry>();
 
     public virtual Department? Department { get; set; }
+
+    public virtual AppUser? User { get; set; }
 }
