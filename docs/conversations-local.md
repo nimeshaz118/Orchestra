@@ -11,17 +11,17 @@ Next apply `infrastructure/database/migrations/012_notification_dismissal_and_ai
 Configure .NET user secrets for `src/backend/Orchestra.Api`:
 
 ```powershell
-dotnet user-secrets set "AiChat:BaseUrl" "http://127.0.0.1:8000/" --project src/backend/Orchestra.Api
-dotnet user-secrets set "AiChat:ServiceToken" "choose-a-long-private-value" --project src/backend/Orchestra.Api
+dotnet user-secrets set "AiService:BaseUrl" "http://127.0.0.1:8000/" --project src/backend/Orchestra.Api
+dotnet user-secrets set "AiService:ServiceToken" "choose-a-long-private-value" --project src/backend/Orchestra.Api
 dotnet user-secrets set "AiChat:CreditsPerUsd" "1000" --project src/backend/Orchestra.Api
 dotnet user-secrets set "AiChat:MaxOutputTokens" "512" --project src/backend/Orchestra.Api
 ```
 
-Set the **same** `ORCHESTRA_AI_SERVICE_TOKEN` in `src/ai-service/.env` and add a provider key such as `NVIDIA_API_KEY_PRIMARY`. Never commit the .env file. Provider DB rows hold `credential_reference=NVIDIA_API_KEY_PRIMARY`, not the key value.
+Set the **same** `ORCHESTRA_AI_SERVICE_TOKEN` in `src/ai-service/.env`, set `ORCHESTRA_API_BASE_URL=http://localhost:5000` for the local .NET API, and add a provider key such as `NVIDIA_API_KEY_PRIMARY`. Never commit the .env file. Provider DB rows hold `credential_reference=NVIDIA_API_KEY_PRIMARY`, not the key value.
 
-`1 USD = 1000 credits` is provisional. A chat reserves the maximum expected charge based on the chosen model's USD pricing, an input token budget and maximum output tokens. On confirmed usage, the app consumes the charge and releases the remainder. If the provider cannot report usage or the browser disconnects, the request is marked `RECONCILIATION_REQUIRED` and its reservation remains until a reconciliation workflow confirms actual billing. Coordinate this workflow with the credit/AI-request owner before production use.
+`1 USD = 1000 credits` is provisional. .NET orders eligible, affordable candidates by routing policy and reserves enough credits for any model it sends to Python. Python validates the candidates against the catalog and can skip a model whose local configuration fails validation. .NET records the selected model, charges its price for confirmed usage, and releases the rest of the reservation. If the provider cannot report usage or the browser disconnects, the request is marked `RECONCILIATION_REQUIRED` and its reservation remains until a reconciliation workflow confirms actual billing. Coordinate this workflow with the credit/AI-request owner before production use.
 
-Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/v1/requests/{requestId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
+Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/requests/{requestId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
 
 `GET /api/v1/notifications` excludes rows where `dismissed_at IS NOT NULL` and returns only the signed-in user's inbox. Notification creation should continue storing optional structured `data` as JSONB; the inbox and dismissal endpoints only read or change notification visibility fields.
 
@@ -33,7 +33,7 @@ uv sync --locked
 uv run --locked --env-file .env uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-In another terminal run `dotnet run --project src/backend/Orchestra.Api --launch-profile https`, or start Orchestra.Api in Visual Studio. PostgreSQL must be running and configured in the .NET connection string. The private service routes are `/internal/v1/chat` and `/internal/v1/chat/stream`.
+In another terminal run `dotnet run --project src/backend/Orchestra.Api --launch-profile https`, or start Orchestra.Api in Visual Studio. PostgreSQL must be running and configured in the .NET connection string. The conversation API calls Python at `/internal/chat/stream`. Python uses the service token to look up permitted models at .NET's `/internal/v1/chat/models`.
 
 ## Test
 

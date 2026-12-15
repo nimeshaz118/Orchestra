@@ -125,6 +125,7 @@ class CancelChatResponse(BaseModel):
                                                            serialization_alias="providerCancellationSupported")
     partial_output: str | None = Field(default=None, serialization_alias="partialOutput")
     usage: ProviderUsage | None = None
+    provider_started: bool | None = Field(default=None, serialization_alias="providerStarted")
 
 
 @dataclass
@@ -142,7 +143,8 @@ class Generation:
 
     def cancellation_result(self, state: RequestState) -> CancelChatResponse:
         return CancelChatResponse(request_id=self.request_id, state=state,
-                                  partial_output="".join(self.text) or None, usage=self.usage)
+                                  partial_output="".join(self.text) or None, usage=self.usage,
+                                  provider_started=self.call.started)
 
 
 class Generations:
@@ -151,10 +153,13 @@ class Generations:
     max_finished = 2048
     max_active = 128
     max_retained_text = 4 * 1024 * 1024
+    pending_seconds = 120
+    max_pending = 1024
 
     def __init__(self):
         self.active: dict[UUID, Generation] = {}
         self.finished: OrderedDict[UUID, tuple[float, CancelChatResponse]] = OrderedDict()
+        self.pending: OrderedDict[UUID, tuple[float, CancellationReason]] = OrderedDict()
         self.retained_text = 0
 
     def start(self, request_id: UUID) -> Generation:
@@ -164,6 +169,9 @@ class Generations:
         if len(self.active) >= self.max_active:
             raise HTTPException(503, "The AI service is busy.")
         generation = Generation(request_id)
+        pending = self.pending.pop(request_id, None)
+        if pending is not None:
+            generation.cancel(pending[1])
         self.active[request_id] = generation
         return generation
 
@@ -185,10 +193,21 @@ class Generations:
             return generation.cancellation_result("cancellation_requested")
         if request_id in self.finished:
             return self.finished[request_id][1]
+        # Cancellation can reach Python just before the stream request is registered.
+        self.pending[request_id] = (monotonic(), reason)
+        self.pending.move_to_end(request_id)
+        self.prune()
         return CancelChatResponse(request_id=request_id, state="not_found")
 
     def prune(self) -> None:
-        expires_before = monotonic() - self.retention_seconds
+        now = monotonic()
+        while self.pending:
+            oldest, _ = next(iter(self.pending.values()))
+            if oldest > now - self.pending_seconds and len(self.pending) <= self.max_pending:
+                break
+            self.pending.popitem(last=False)
+
+        expires_before = now - self.retention_seconds
         while self.finished:
             oldest, _ = next(iter(self.finished.values()))
             if (oldest > expires_before and len(self.finished) <= self.max_finished and
@@ -384,7 +403,8 @@ async def stream_chat(registry: Generations, generation: Generation,
             result = generation.cancellation_result("cancelled")
             registry.finish(generation)
             yield format_event("cancelled", {"partialOutput": result.partial_output,
-                                             "usage": result.usage.model_dump(by_alias=True) if result.usage else None})
+                                             "usage": result.usage.model_dump(by_alias=True) if result.usage else None,
+                                             "providerStarted": result.provider_started})
     finally:
         if not terminal:
             generation.cancel("client_disconnected")

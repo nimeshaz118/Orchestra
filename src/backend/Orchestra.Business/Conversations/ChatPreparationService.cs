@@ -44,10 +44,10 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
             var name = await db.AiModels.AsNoTracking().Where(x =>
                 x.ModelId == previous.SelectedModelId).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
             await tx.CommitAsync(ct);
-            return new PreparedChat(previous.RequestId, conversationId, true, previous.Status,
+            return new PreparedChat(previous.RequestId, null,
                 previous.SelectedModelId is Guid modelId
-                    ? new SelectedProvider(modelId, name ?? "AI model", "", "", null, 0)
-                    : null, null, MaxOutput);
+                    ? new MessageModelDto(modelId, name ?? "AI model")
+                    : null);
         }
 
         if (conversation.IsArchived)
@@ -62,7 +62,7 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
             throw new ApiException(422, "SERVICE_DISABLED", "Chat is unavailable for this department.");
 
         var now = DateTime.UtcNow;
-        var candidate = await (
+        var catalog = await (
             from policy in db.RoutingPolicies.AsNoTracking()
             join model in db.AiModels.AsNoTracking() on policy.ModelId equals model.ModelId
             join provider in db.AiProviders.AsNoTracking() on model.ProviderId equals provider.ProviderId
@@ -78,40 +78,63 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
                   (conversation.DepartmentId == null || db.DepartmentModels.Any(enabled =>
                        enabled.DepartmentId == conversation.DepartmentId &&
                        enabled.ModelId == model.ModelId && enabled.IsEnabled))
-            orderby policy.DepartmentId == conversation.DepartmentId descending, policy.Priority
-            select new { model, provider, pricing }
-        ).FirstOrDefaultAsync(ct);
-        if (candidate is null)
+            orderby policy.DepartmentId == conversation.DepartmentId descending, policy.Priority,
+                pricing.EffectiveFrom descending, model.ModelId, pricing.PricingId
+            select new { model, pricing }
+        ).ToListAsync(ct);
+        if (catalog.Count == 0)
             throw new ApiException(503, "NO_ELIGIBLE_MODEL", "No active, priced chat model is available.");
 
-        var maxInput = Math.Min(32_000, (candidate.model.ContextWindowTokens ?? 8192) - MaxOutput - 128);
-        if (maxInput < 1 || Encoding.UTF8.GetByteCount(prompt) + 128 > maxInput)
-            throw new ApiException(400, "VALIDATION_ERROR", "The prompt exceeds the selected model's input limit.");
-        var history = await db.ConversationMessages.AsNoTracking().Where(x =>
-            x.ConversationId == conversationId && x.DeletedAt == null && x.Status == "COMPLETED" &&
-            (x.Role == "USER" || x.Role == "ASSISTANT"))
-            .OrderByDescending(x => x.SequenceId).Take(12)
-            .Select(x => new ChatInputMessage(x.Role == "USER" ? "user" : "assistant", x.Content))
-            .ToListAsync(ct);
-        history.Reverse();
-        history.Add(new ChatInputMessage("user", prompt));
-        while (history.Count > 1 &&
-               history.Sum(x => Encoding.UTF8.GetByteCount(x.Content) + 32) + 128 > maxInput)
-            history.RemoveAt(0);
+        var promptSize = Encoding.UTF8.GetByteCount(prompt) + 32 + 128;
+        var eligible = catalog.DistinctBy(entry => entry.model.ModelId)
+            .Select(entry => new
+            {
+                entry.model, entry.pricing,
+                ContextLimit = entry.model.ContextWindowTokens ?? 8192,
+                InputLimit = Math.Min(32_000, (entry.model.ContextWindowTokens ?? 8192) - MaxOutput - 128)
+            })
+            .Where(entry => entry.InputLimit >= promptSize)
+            .ToArray();
+        if (eligible.Length == 0)
+            throw new ApiException(400, "VALIDATION_ERROR", "The prompt exceeds the available models' input limits.");
 
         var account = await credits.FindAccountAsync(conversation.DepartmentId, ct)
             ?? throw new ApiException(422, "INSUFFICIENT_CREDITS", "No credit account is available.");
         await credits.LockAccountAsync(account.CreditAccountId, ct);
         await db.Entry(account).ReloadAsync(ct);
-        var reserved = ChatCredits.Credits(
-            ChatCredits.Cost(maxInput, MaxOutput, candidate.pricing), Rate);
+        var affordable = eligible
+            .Where(entry => ChatCredits.Credits(
+                ChatCredits.Cost(entry.InputLimit, MaxOutput, entry.pricing), Rate) <= account.AvailableCredits)
+            .Take(32)
+            .ToArray();
+        if (affordable.Length == 0)
+            throw new ApiException(422, "INSUFFICIENT_CREDITS", "Insufficient available credits.");
+
+        // Every candidate receives the same history and token limits, including on fallback.
+        var maxInput = affordable.Min(entry => entry.InputLimit);
+        var reserved = affordable.Max(entry => ChatCredits.Credits(
+            ChatCredits.Cost(maxInput, MaxOutput, entry.pricing), Rate));
+        var candidates = affordable.Select(entry => new ChatModelCandidate(
+            entry.model.ModelId, entry.model.ProviderId, entry.model.DisplayName,
+            entry.pricing.PricingId, entry.ContextLimit)).ToArray();
+
+        var history = await db.ConversationMessages.AsNoTracking().Where(x =>
+            x.ConversationId == conversationId && x.DeletedAt == null && x.Status == "COMPLETED" &&
+            (x.Role == "USER" || x.Role == "ASSISTANT") && x.Content.Length > 0 && x.Content.Length <= 20_000)
+            .OrderByDescending(x => x.SequenceId).Take(12)
+            .Select(x => new ChatInputMessage(x.Role == "USER" ? "user" : "assistant", x.Content))
+            .ToListAsync(ct);
+        history.Reverse();
+        while (history.Count > 0 &&
+               history.Sum(x => Encoding.UTF8.GetByteCount(x.Content) + 32) + promptSize > maxInput)
+            history.RemoveAt(0);
+
         var request = new AiRequest
         {
             RequestId = Guid.NewGuid(), ConversationId = conversationId,
             IdempotencyKey = dbKey, CorrelationId = Guid.NewGuid(),
             PromptText = prompt, PromptHash = ConversationsService.Hash(prompt),
-            SelectedModelId = candidate.model.ModelId, ChatCreditAccountId = account.CreditAccountId,
-            ChatPricingId = candidate.pricing.PricingId, ChatReservedCredits = reserved,
+            ChatCreditAccountId = account.CreditAccountId, ChatReservedCredits = reserved,
             ChatCreditsPerUsd = Rate, Status = "PROCESSING", RequestedAt = now,
             StartedAt = now, UpdatedAt = now
         };
@@ -127,10 +150,7 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
         await db.Conversations.Where(x => x.ConversationId == conversationId)
             .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now), ct);
         await tx.CommitAsync(ct);
-        return new PreparedChat(request.RequestId, conversationId, false, "PROCESSING",
-            new SelectedProvider(candidate.model.ModelId, candidate.model.DisplayName,
-                candidate.model.ProviderModelKey, candidate.provider.BaseUrl,
-                candidate.provider.CredentialReference, candidate.provider.TimeoutSeconds),
-            history, MaxOutput);
+        return new PreparedChat(request.RequestId, new ChatDispatch(userId, conversationId, request.CorrelationId,
+            conversation.DepartmentId, prompt, history, candidates, maxInput, MaxOutput));
     }
 }

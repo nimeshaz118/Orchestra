@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -9,11 +10,13 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
 using Orchestra.Api.Modules.Auth;
 using Orchestra.Api.Modules.Catalog;
+using Orchestra.Api.Modules.Conversations;
 using Orchestra.Api.Modules.Departments;
 using Orchestra.Api.Modules.Domains;
 using Orchestra.Api.Modules.FeatureFlags;
@@ -972,6 +975,157 @@ public sealed class PostgresAuthFlowTests
         Assert.Equal(3.25m, item.ConfirmedCreditsConsumed);
         Assert.Equal(3.25m, byModel.TotalConfirmedCredits);
     });
+
+    [PostgresFact]
+    [Trait("Category", "PostgreSQL")]
+    public Task Conversation_bills_the_model_selected_by_python_and_releases_unused_credits() => WithDatabaseAsync(async connection =>
+    {
+        var userId = Guid.NewGuid();
+        var departmentId = Guid.NewGuid();
+        var conversationId = Guid.NewGuid();
+        var providerId = Guid.NewGuid();
+        var primary = Guid.NewGuid();
+        var backup = Guid.NewGuid();
+        var backupPriceId = Guid.NewGuid();
+        await using (var database = new NpgsqlConnection(connection))
+        {
+            await database.OpenAsync();
+            var migrations = Path.GetDirectoryName(FindSchemaFile())!;
+            foreach (var file in new[] { "011_conversation_chat.sql", "011_credit_request_user_accounts_and_review.sql",
+                "012_notification_dismissal_and_ai_cancellation.sql" })
+            {
+                await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(migrations, file)), database);
+                await apply.ExecuteNonQueryAsync();
+            }
+            await using var seed = new NpgsqlCommand("""
+                INSERT INTO ai_orchestration.department (department_id, department_name) VALUES (@departmentId, 'Chat test');
+                INSERT INTO ai_orchestration.app_user
+                    (user_id, email, password_hash, role_code, department_id, first_name, last_name, status)
+                VALUES (@userId, 'chat@example.test', 'unused', 'USER', @departmentId, 'Chat', 'User', 'ACTIVE');
+                INSERT INTO ai_orchestration.conversation (conversation_id, user_id, department_id) VALUES (@conversationId, @userId, @departmentId);
+                INSERT INTO ai_orchestration.ai_provider (provider_id, provider_name, base_url)
+                VALUES (@providerId, 'Chat test', 'https://provider.example.test');
+                INSERT INTO ai_orchestration.ai_model (model_id, provider_id, provider_model_key, display_name, context_window_tokens)
+                VALUES (@primary, @providerId, 'primary', 'Primary', 4096), (@backup, @providerId, 'backup', 'Backup', 4096);
+                INSERT INTO ai_orchestration.department_model (department_id, model_id) VALUES (@departmentId, @primary), (@departmentId, @backup);
+                INSERT INTO ai_orchestration.routing_policy
+                    (policy_name, model_id, task_category, scope_type, priority, created_by)
+                VALUES ('Primary', @primary, 'GENERAL_PURPOSE', 'GLOBAL', 1, @userId),
+                       ('Backup', @backup, 'GENERAL_PURPOSE', 'GLOBAL', 2, @userId);
+                INSERT INTO ai_orchestration.model_pricing
+                    (pricing_id, model_id, version_number, input_cost_per_million_tokens, output_cost_per_million_tokens, effective_from)
+                VALUES (gen_random_uuid(), @primary, 1, 10, 20, now()), (@backupPriceId, @backup, 1, 3, 5, now());
+                INSERT INTO ai_orchestration.credit_account (scope_type, department_id, available_credits)
+                VALUES ('DEPARTMENT', @departmentId, 100);
+                """, database);
+            seed.Parameters.AddWithValue("departmentId", departmentId);
+            seed.Parameters.AddWithValue("userId", userId);
+            seed.Parameters.AddWithValue("conversationId", conversationId);
+            seed.Parameters.AddWithValue("providerId", providerId);
+            seed.Parameters.AddWithValue("primary", primary);
+            seed.Parameters.AddWithValue("backup", backup);
+            seed.Parameters.AddWithValue("backupPriceId", backupPriceId);
+            await seed.ExecuteNonQueryAsync();
+        }
+
+        var options = new DbContextOptionsBuilder<OrchestraDbContext>().UseNpgsql(connection).Options;
+        await using var db = new OrchestraDbContext(options);
+        using var configuration = new ConfigurationManager();
+        configuration["AiService:BaseUrl"] = "http://ai-service.example.test/";
+        configuration["AiService:ServiceToken"] = "test-service-token";
+        configuration["AiChat:MaxOutputTokens"] = "64";
+        var credits = new ChatCredits(db);
+        var preparation = new ChatPreparationService(db, credits, configuration);
+        var prepared = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
+        var saved = await db.AiRequests.AsNoTracking().SingleAsync();
+        Assert.Null(saved.SelectedModelId);
+        Assert.Equal(40.32m, saved.ChatReservedCredits);
+
+        using var handler = new ChatSelectionHandler(
+            $$"""
+            event: model
+            data: {"modelId":"{{backup}}","providerId":"{{providerId}}"}
+
+            event: token
+            data: {"text":"Answer"}
+
+            event: usage
+            data: {"inputTokens":20,"outputTokens":10}
+
+            event: completed
+            data: {"status":"completed"}
+            """);
+        using var client = new HttpClient(handler) { BaseAddress = new Uri(configuration["AiService:BaseUrl"]!) };
+        var execution = new ChatExecutionService(credits, new ChatRequestStateService(db), client,
+            configuration, NullLogger<ChatExecutionService>.Instance);
+        var events = new List<(string Name, JsonElement Data)>();
+        Task Capture(string name, object data, CancellationToken _)
+        {
+            events.Add((name, JsonSerializer.SerializeToElement(data, new JsonSerializerOptions(JsonSerializerDefaults.Web))));
+            return Task.CompletedTask;
+        }
+        await execution.StreamAsync(prepared, Capture, default);
+        Assert.Equal(new[] { "request", "model", "token", "completed" }, events.Select(x => x.Name));
+        Assert.Equal("Backup", events[1].Data.GetProperty("displayName").GetString());
+        var sent = Assert.Single(handler.Requests);
+        Assert.Equal("Hello", sent.GetProperty("message").GetString());
+        Assert.Empty(sent.GetProperty("recentHistory").EnumerateArray());
+        Assert.Equal(departmentId, sent.GetProperty("serviceRestrictions").GetProperty("departmentId").GetGuid());
+        Assert.Equal(new[] { primary, backup }, sent.GetProperty("permittedModelCandidates")
+            .EnumerateArray().Select(candidate => candidate.GetProperty("modelId").GetGuid()));
+
+        saved = await db.AiRequests.AsNoTracking().SingleAsync();
+        Assert.Equal(backup, saved.SelectedModelId);
+        Assert.Equal(backupPriceId, saved.ChatPricingId);
+        Assert.Equal("COMPLETED", saved.Status);
+        var usage = await db.UsageRecords.AsNoTracking().SingleAsync();
+        Assert.Equal(backupPriceId, usage.PricingId);
+        Assert.Equal(0.11m, usage.CreditsConsumed);
+        var account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
+        Assert.Equal(99.89m, account.AvailableCredits);
+        Assert.Equal(0m, account.ReservedCredits);
+
+        var replay = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
+        events.Clear();
+        await execution.StreamAsync(replay, Capture, default);
+        Assert.Equal("Backup", events[1].Data.GetProperty("displayName").GetString());
+        Assert.Single(handler.Requests);
+        Assert.Equal(1, await db.UsageRecords.CountAsync());
+
+        handler.Stream = """
+            event: cancelled
+            data: {"usage":null,"providerStarted":false}
+            """;
+        var cancelled = await preparation.PrepareAsync(userId, conversationId, "Second prompt", "second", default);
+        events.Clear();
+        await execution.StreamAsync(cancelled, Capture, default);
+        Assert.Equal(new[] { "request", "cancelled" }, events.Select(x => x.Name));
+        Assert.Equal("CANCELLED", (await db.AiRequests.AsNoTracking()
+            .SingleAsync(x => x.RequestId == cancelled.RequestId)).Status);
+        account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
+        Assert.Equal(99.89m, account.AvailableCredits);
+        Assert.Equal(0m, account.ReservedCredits);
+        Assert.Equal(1, await db.UsageRecords.CountAsync());
+    });
+
+    private sealed class ChatSelectionHandler(string stream) : HttpMessageHandler
+    {
+        internal string Stream { get; set; } = stream;
+        internal List<JsonElement> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/internal/chat/stream", request.RequestUri!.AbsolutePath);
+            Assert.Equal("Bearer test-service-token", request.Headers.Authorization?.ToString());
+            Assert.True(Guid.TryParse(Assert.Single(request.Headers.GetValues("X-Correlation-Id")), out _));
+            Requests.Add(await request.Content!.ReadFromJsonAsync<JsonElement>(ct));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Stream, Encoding.UTF8, "text/event-stream")
+            };
+        }
+    }
 
     private static async Task WithDatabaseAsync(Func<string, Task> test)
     {

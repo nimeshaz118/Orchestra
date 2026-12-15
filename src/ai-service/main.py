@@ -95,6 +95,8 @@ async def prepare_chat(body: ChatRequest, token: str, correlation_id: str) -> tu
         raise HTTPException(422, "At least one permitted chat model is required.")
     generation = generations.start(body.request_id)
     try:
+        if generation.cancel_reason:
+            return generation, None
         try:
             models = await asyncio.wait_for(asyncio.to_thread(load_chat_models, body, token, correlation_id),
                                             timeout=READINESS_CONNECT_TIMEOUT)
@@ -128,7 +130,13 @@ async def generate_chat(body: ChatRequest, response: Response, token: ServiceTok
 @app.post("/internal/chat/stream", response_class=ChatStreamResponse)
 async def generate_chat_stream(body: ChatRequest, token: ServiceToken,
                                correlation_id: CorrelationId) -> ChatStreamResponse:
-    generation, chat = await prepare_chat(body, token, correlation_id)
+    try:
+        generation, chat = await prepare_chat(body, token, correlation_id)
+    except HTTPException as error:
+        if error.status_code in (422, 503):
+            # A selection or catalog failure occurs before any provider operation.
+            error.headers = {**(error.headers or {}), "X-Orchestra-Provider-Started": "false"}
+        raise
     return ChatStreamResponse(stream_chat(generations, generation, chat), media_type="text/event-stream",
                               headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
                                        "X-Correlation-Id": correlation_id})

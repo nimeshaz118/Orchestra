@@ -41,11 +41,18 @@ class ProviderCall:
         self.cancelled = Event()
         self._lock = Lock()
         self._connection: PublicHTTPSConnection | None = None
+        self._started = False
+
+    @property
+    def started(self) -> bool:
+        with self._lock:
+            return self._started
 
     def attach(self, connection: "PublicHTTPSConnection") -> None:
         with self._lock:
             if self.cancelled.is_set():
                 raise ProviderCancelled
+            self._started = True
             self._connection = connection
 
     def detach(self) -> None:

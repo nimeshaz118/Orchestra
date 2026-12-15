@@ -16,8 +16,9 @@ public sealed record MessageDto(Guid MessageId, string Role, string Content, str
     DateTime CreatedAt, MessageModelDto? Model, Guid? RequestId);
 public sealed record MessagePageDto(IReadOnlyList<MessageDto> Items, string? NextCursor);
 public sealed record ChatInputMessage(string Role, string Content);
-public sealed record SelectedProvider(Guid ModelId, string DisplayName, string ModelKey,
-    string BaseUrl, string? CredentialReference, int TimeoutSeconds);
-public sealed record PreparedChat(Guid RequestId, Guid ConversationId, bool Replay,
-    string Status, SelectedProvider? Provider, IReadOnlyList<ChatInputMessage>? Messages,
-    int MaxOutputTokens);
+public sealed record ChatModelCandidate(Guid ModelId, Guid ProviderId, string DisplayName,
+    Guid PricingId, int ContextLimit);
+public sealed record ChatDispatch(Guid UserId, Guid ConversationId, Guid CorrelationId,
+    Guid? DepartmentId, string Prompt, IReadOnlyList<ChatInputMessage> History,
+    IReadOnlyList<ChatModelCandidate> Candidates, int MaxInputTokens, int MaxOutputTokens);
+public sealed record PreparedChat(Guid RequestId, ChatDispatch? Dispatch, MessageModelDto? ReplayedModel = null);

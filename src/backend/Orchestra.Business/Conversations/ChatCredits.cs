@@ -57,9 +57,16 @@ public sealed class ChatCredits(OrchestraDbContext db)
         AddLedger(account, request, userId, "RESERVE", amount, -amount, amount);
     }
 
-    // Called only when Python has confirmed that no provider request was sent.
     public async Task<decimal> CancelBeforeProviderAsync(Guid requestId,
-        bool confirmedNoProvider, CancellationToken ct)
+        bool confirmedNoProvider, CancellationToken ct) =>
+        (await FinishBeforeProviderAsync(requestId, confirmedNoProvider, null, ct)).Released;
+
+    public Task<(decimal Released, bool Cancelled)> FailBeforeProviderAsync(
+        Guid requestId, string failureCode, CancellationToken ct) =>
+        FinishBeforeProviderAsync(requestId, confirmedNoProvider: true, failureCode, ct);
+
+    private async Task<(decimal Released, bool Cancelled)> FinishBeforeProviderAsync(Guid requestId,
+        bool confirmedNoProvider, string? failureCode, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -67,11 +74,11 @@ public sealed class ChatCredits(OrchestraDbContext db)
             $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
         var request = await db.AiRequests.SingleAsync(x => x.RequestId == requestId, ct);
         if (request.Status == "CANCELLED")
-            return 0;
+            return (0, true);
         if (request.Status is not ("QUEUED" or "PROCESSING"))
-            return 0;
+            return (0, false);
         if (request.Status == "PROCESSING" && !confirmedNoProvider)
-            return 0;
+            return (0, false);
 
         var released = request.ChatReservedCredits;
         if (released > 0)
@@ -88,16 +95,21 @@ public sealed class ChatCredits(OrchestraDbContext db)
                 .Select(x => x.UserId).SingleAsync(ct);
             AddLedger(account, request, owner, "RELEASE", released, released, -released);
         }
-        request.CancellationRequestedAt ??= DateTime.UtcNow;
-        request.Status = "CANCELLED";
-        request.CompletedAt = DateTime.UtcNow;
+        var now = DateTime.UtcNow;
+        var cancelled = failureCode is null || request.CancellationRequestedAt is not null;
+        if (cancelled)
+            request.CancellationRequestedAt ??= now;
+        request.Status = cancelled ? "CANCELLED" : "FAILED";
+        request.FailureCode = cancelled ? null : failureCode;
+        request.CompletedAt = now;
+        request.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
-        return released;
+        return (released, cancelled);
     }
 
     public async Task<(Guid? MessageId, decimal Charged, decimal Released, bool Cancelled, bool EmptyResponse)> SettleAsync(Guid requestId,
-        int input, int output, string text, CancellationToken ct)
+        int input, int output, string text, bool providerCancelled, bool providerFailed, CancellationToken ct)
     {
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -113,7 +125,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         await LockAccountAsync(accountId, ct);
         var account = await db.CreditAccounts.SingleAsync(x => x.CreditAccountId == accountId, ct);
         var price = await db.ModelPricings.AsNoTracking()
-            .SingleAsync(x => x.PricingId == priceId, ct);
+            .SingleAsync(x => x.PricingId == priceId && x.ModelId == request.SelectedModelId, ct);
         var userId = await db.Conversations.AsNoTracking()
             .Where(x => x.ConversationId == request.ConversationId)
             .Select(x => x.UserId).SingleAsync(ct);
@@ -137,17 +149,22 @@ public sealed class ChatCredits(OrchestraDbContext db)
             AddLedger(account, request, userId, "RELEASE", refund, refund, -refund);
         }
         account.Version++;
-        var cancelled = request.CancellationRequestedAt is not null;
-        var emptyResponse = !cancelled && string.IsNullOrWhiteSpace(text);
-        request.Status = cancelled ? "CANCELLED" : emptyResponse ? "FAILED" : "COMPLETED";
-        if (emptyResponse)
+        var cancelled = providerCancelled || request.CancellationRequestedAt is not null;
+        var emptyResponse = !cancelled && !providerFailed && string.IsNullOrWhiteSpace(text);
+        request.Status = cancelled ? "CANCELLED" : emptyResponse || providerFailed ? "FAILED" : "COMPLETED";
+        if (!cancelled && providerFailed)
+        {
+            request.FailureCode = "PROVIDER_STREAM_FAILED";
+            request.FailureMessage = "The model stopped before completing the answer.";
+        }
+        else if (emptyResponse)
         {
             request.FailureCode = "EMPTY_MODEL_RESPONSE";
             request.FailureMessage = "The model finished without returning an answer. Try again with a new message key.";
         }
         request.CompletedAt = now;
         Guid? messageId = null;
-        if (!emptyResponse && (!cancelled || text.Length > 0))
+        if (text.Length > 0 && !emptyResponse)
         {
             messageId = Guid.NewGuid();
             db.ConversationMessages.Add(new ConversationMessage
@@ -155,14 +172,14 @@ public sealed class ChatCredits(OrchestraDbContext db)
                 MessageId = messageId.Value, ConversationId = request.ConversationId,
                 RequestId = requestId, ModelId = request.SelectedModelId,
                 Role = "ASSISTANT", Content = text,
-                Status = cancelled ? "CANCELLED" : "COMPLETED", CreatedAt = now
+                Status = request.Status, CreatedAt = now
             });
         }
         db.AiResponses.Add(new AiResponse
         {
             ResponseId = Guid.NewGuid(), RequestId = requestId,
             ResponseText = text,
-            FinishReason = cancelled ? "cancelled" : emptyResponse ? "empty" : "stop",
+            FinishReason = cancelled ? "cancelled" : emptyResponse ? "empty" : providerFailed ? "error" : "stop",
             CreatedAt = now
         });
         db.UsageRecords.Add(new UsageRecord

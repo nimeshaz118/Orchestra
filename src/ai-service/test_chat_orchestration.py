@@ -137,6 +137,38 @@ class PrivateChatTests(unittest.TestCase):
         self.assertIn('data: {"inputTokens":2,"outputTokens":1,"providerUsageId":"response-1"}', response.text)
         self.assertIn('data: {"status":"completed"}', response.text)
 
+    def test_stream_uses_backup_when_primary_credential_is_unavailable(self):
+        backup = str(uuid4())
+        self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
+        self.catalog.return_value = [
+            ChatCatalogModel.model_validate(self.catalog_payload | {"credentialReference": "MISSING_TEST_API_KEY"}),
+            ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup, "providerModelKey": "backup"}),
+        ]
+        self.set_lines({"choices": [{"delta": {"content": "From backup"}}]}, b"\n",
+                       {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}, b"\n",
+                       b"data: [DONE]\n", b"\n")
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(f'"modelId":"{backup}"', response.text)
+        self.assertEqual(json.loads(self.connection.return_value.request.call_args.args[2])["model"], "backup")
+        self.connection.assert_called_once()
+
+    def test_rejected_models_confirm_no_provider_started(self):
+        self.catalog.return_value = []
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.headers["X-Orchestra-Provider-Started"], "false")
+        self.connection.assert_not_called()
+
+    def test_cancel_before_registration_prevents_a_provider_request(self):
+        self.assertEqual(self.cancel().json()["state"], "not_found")
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('event: cancelled\ndata: {"partialOutput":null,"usage":null,"providerStarted":false}', response.text)
+        self.assertFalse(self.cancel().json()["providerStarted"])
+        self.catalog.assert_not_called()
+        self.connection.assert_not_called()
+
     def test_partial_stream_failure_preserves_output_without_using_backup(self):
         backup = str(uuid4())
         self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
@@ -170,7 +202,9 @@ class PrivateChatTests(unittest.TestCase):
             self.assertEqual(cancellation["state"], "cancellation_requested")
             self.assertEqual(cancellation["partialOutput"], "Partial")
             self.assertFalse(cancellation["providerCancellationSupported"])
-            self.assertIn('event: cancelled\ndata: {"partialOutput":"Partial","usage":null}', stream.result(4).text)
+            self.assertTrue(cancellation["providerStarted"])
+            self.assertIn('event: cancelled\ndata: {"partialOutput":"Partial","usage":null,"providerStarted":true}',
+                          stream.result(4).text)
         repeat = self.cancel().json()
         self.assertEqual(repeat["state"], "cancelled")
         self.assertEqual(repeat["partialOutput"], "Partial")

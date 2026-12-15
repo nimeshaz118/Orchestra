@@ -84,19 +84,13 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
 
         try
         {
-            using var message = new HttpRequestMessage(HttpMethod.Post,
-                $"internal/v1/requests/{requestId}/cancel");
-            message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            message.Headers.Add("X-Correlation-Id", request.CorrelationId.ToString());
-            message.Content = JsonContent.Create(new { reason = "user_cancelled" });
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            using var response = await client.SendAsync(message, timeout.Token);
-            if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException("The private cancellation endpoint is unavailable.");
-            var internalResult = await response.Content.ReadFromJsonAsync<InternalCancelDto>(
-                cancellationToken: timeout.Token);
-            if (internalResult is null)
-                throw new HttpRequestException("The private cancellation response is invalid.");
+            var internalResult = await SendCancellationAsync(
+                $"internal/requests/{requestId}/cancel", request.CorrelationId, token, timeout.Token);
+            // Existing in-flight legacy generations use a separate Python registry.
+            if (internalResult.State == "not_found")
+                internalResult = await SendCancellationAsync(
+                    $"internal/v1/requests/{requestId}/cancel", request.CorrelationId, token, timeout.Token);
 
             // Only the definitive 'provider never started' response can release
             // a reservation immediately. The running stream handles known usage.
@@ -113,6 +107,20 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
 
         request = await OwnedAsync(userId, requestId, ct);
         return await ResultAsync(requestId, request.Status, ct);
+    }
+
+    private async Task<InternalCancelDto> SendCancellationAsync(
+        string path, Guid correlationId, string token, CancellationToken ct)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Post, path);
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        message.Headers.Add("X-Correlation-Id", correlationId.ToString());
+        message.Content = JsonContent.Create(new { reason = "user_cancelled" });
+        using var response = await client.SendAsync(message, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException("The private cancellation endpoint is unavailable.");
+        return await response.Content.ReadFromJsonAsync<InternalCancelDto>(cancellationToken: ct)
+            ?? throw new HttpRequestException("The private cancellation response is invalid.");
     }
 
     private async Task<CancelAiRequestDto> ResultAsync(Guid requestId, string status, CancellationToken ct)
