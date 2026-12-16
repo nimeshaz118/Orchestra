@@ -27,7 +27,6 @@ public partial class OrchestraDbContext
             .HasConstraintName("app_user_role_code_fkey");
 
         ConfigureConversations(modelBuilder);
-        ConfigureNotifications(modelBuilder);
         ConfigureAiRequestCancellation(modelBuilder);
     }
     #pragma warning restore CA1822

@@ -8,6 +8,8 @@ public sealed record NotificationDto(
     string Title,
     string Message,
     JsonElement Data,
+    string ScopeType,
+    Guid? DepartmentId,
     DateTime? ReadAt,
     DateTime CreatedAt);
 

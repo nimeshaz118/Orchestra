@@ -46,6 +46,8 @@ public partial class OrchestraDbContext : DbContext
 
     public virtual DbSet<Notification> Notifications { get; set; }
 
+    public virtual DbSet<NotificationUserState> NotificationUserStates { get; set; }
+
     public virtual DbSet<OrganizationProfile> OrganizationProfiles { get; set; }
 
     public virtual DbSet<PlatformSetting> PlatformSettings { get; set; }
@@ -864,9 +866,17 @@ public partial class OrchestraDbContext : DbContext
 
             entity.ToTable("notification", "ai_orchestration");
 
-            entity.HasIndex(e => new { e.UserId, e.CreatedAt }, "ix_notification_user_unread")
+            entity.HasIndex(e => new { e.UserId, e.CreatedAt }, "ix_notification_personal_user_created")
                 .IsDescending(false, true)
-                .HasFilter("(read_at IS NULL)");
+                .HasFilter("(scope_type = 'PERSONAL'::character varying)");
+
+            entity.HasIndex(e => new { e.DepartmentId, e.CreatedAt }, "ix_notification_department_created")
+                .IsDescending(false, true)
+                .HasFilter("(scope_type = 'DEPARTMENT'::character varying)");
+
+            entity.HasIndex(e => e.CreatedAt, "ix_notification_global_created")
+                .IsDescending(true)
+                .HasFilter("(scope_type = 'GLOBAL'::character varying)");
 
             entity.HasIndex(e => e.DeduplicationKey, "notification_deduplication_key_key").IsUnique();
 
@@ -883,11 +893,15 @@ public partial class OrchestraDbContext : DbContext
             entity.Property(e => e.DeduplicationKey)
                 .HasMaxLength(180)
                 .HasColumnName("deduplication_key");
+            entity.Property(e => e.DepartmentId).HasColumnName("department_id");
             entity.Property(e => e.Message).HasColumnName("message");
             entity.Property(e => e.NotificationType)
                 .HasMaxLength(50)
                 .HasColumnName("notification_type");
-            entity.Property(e => e.ReadAt).HasColumnName("read_at");
+            entity.Property(e => e.ScopeType)
+                .HasMaxLength(20)
+                .HasDefaultValue("PERSONAL")
+                .HasColumnName("scope_type");
             entity.Property(e => e.Title)
                 .HasMaxLength(255)
                 .HasColumnName("title");
@@ -897,6 +911,40 @@ public partial class OrchestraDbContext : DbContext
                 .HasForeignKey(d => d.UserId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("notification_user_id_fkey");
+
+            entity.HasOne<Department>()
+                .WithMany()
+                .HasForeignKey(e => e.DepartmentId)
+                .OnDelete(DeleteBehavior.ClientSetNull)
+                .HasConstraintName("notification_department_id_fkey");
+        });
+
+        modelBuilder.Entity<NotificationUserState>(entity =>
+        {
+            entity.HasKey(e => new { e.NotificationId, e.UserId })
+                .HasName("notification_user_state_pkey");
+
+            entity.ToTable("notification_user_state", "ai_orchestration");
+
+            entity.HasIndex(e => new { e.UserId, e.NotificationId },
+                "ix_notification_user_state_user_notification");
+
+            entity.Property(e => e.NotificationId).HasColumnName("notification_id");
+            entity.Property(e => e.UserId).HasColumnName("user_id");
+            entity.Property(e => e.ReadAt).HasColumnName("read_at");
+            entity.Property(e => e.DismissedAt).HasColumnName("dismissed_at");
+
+            entity.HasOne<Notification>()
+                .WithMany()
+                .HasForeignKey(e => e.NotificationId)
+                .OnDelete(DeleteBehavior.Cascade)
+                .HasConstraintName("notification_user_state_notification_id_fkey");
+
+            entity.HasOne<AppUser>()
+                .WithMany()
+                .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.Cascade)
+                .HasConstraintName("notification_user_state_user_id_fkey");
         });
 
         modelBuilder.Entity<OrganizationProfile>(entity =>

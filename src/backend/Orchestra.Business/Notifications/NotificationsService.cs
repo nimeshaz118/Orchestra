@@ -16,60 +16,127 @@ public sealed class NotificationsService(OrchestraDbContext db)
                 "CALL ai_orchestration.api_list_notifications($1, 'api_rows')",
                 ReadNotification, ct, userId);
 
-        var notifications = await db.Notifications.AsNoTracking()
-            .Where(x => x.UserId == userId && x.DismissedAt == null)
-            .OrderByDescending(x => x.CreatedAt)
-            .ThenByDescending(x => x.NotificationId)
+        var departmentId = await GetDepartmentIdAsync(userId, ct);
+        var notifications = await (
+                from notification in VisibleNotifications(userId, departmentId).AsNoTracking()
+                join state in db.NotificationUserStates.AsNoTracking().Where(x => x.UserId == userId)
+                    on notification.NotificationId equals state.NotificationId into states
+                from state in states.DefaultIfEmpty()
+                where state == null || state.DismissedAt == null
+                orderby notification.CreatedAt descending, notification.NotificationId descending
+                select new { Notification = notification, ReadAt = state == null ? null : state.ReadAt })
             .ToListAsync(ct);
 
-        return notifications.Select(MapNotification).ToList();
+        return notifications.Select(x => MapNotification(x.Notification, x.ReadAt)).ToList();
     }
 
     public async Task<NotificationReadDto> ReadAsync(Guid userId, Guid notificationId, CancellationToken ct)
     {
-        var now = DateTime.UtcNow;
-        await db.Notifications.Where(x => x.UserId == userId &&
-                x.NotificationId == notificationId && x.DismissedAt == null && x.ReadAt == null)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ReadAt, now), ct);
-
-        // A repeated read returns the original read time. A dismissed or unowned
-        // notification returns the same 404 as an unknown notification.
-        var readAt = await db.Notifications.AsNoTracking()
-            .Where(x => x.UserId == userId && x.NotificationId == notificationId &&
-                        x.DismissedAt == null)
-            .Select(x => x.ReadAt)
-            .SingleOrDefaultAsync(ct);
-        if (readAt is null)
+        var departmentId = await GetDepartmentIdAsync(userId, ct);
+        if (!await VisibleNotifications(userId, departmentId).AnyAsync(
+                x => x.NotificationId == notificationId, ct))
             throw new ApiException(404, "NOTIFICATION_NOT_FOUND", "Notification not found.");
-        return new NotificationReadDto(notificationId, true, readAt.Value);
+
+        var state = await FindStateAsync(userId, notificationId, ct);
+        if (state?.DismissedAt is not null)
+            throw new ApiException(404, "NOTIFICATION_NOT_FOUND", "Notification not found.");
+
+        var readAt = state?.ReadAt ?? DateTime.UtcNow;
+        if (state is null)
+        {
+            db.NotificationUserStates.Add(new NotificationUserState
+            {
+                UserId = userId,
+                NotificationId = notificationId,
+                ReadAt = readAt
+            });
+        }
+        else if (state.ReadAt is null)
+        {
+            state.ReadAt = readAt;
+        }
+
+        await db.SaveChangesAsync(ct);
+        return new NotificationReadDto(notificationId, true, readAt);
     }
 
     public async Task<ReadAllNotificationsDto> ReadAllAsync(Guid userId, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
-        var updated = await db.Notifications.Where(x => x.UserId == userId &&
-                x.DismissedAt == null && x.ReadAt == null)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ReadAt, now), ct);
+        var departmentId = await GetDepartmentIdAsync(userId, ct);
+        var notifications = await (
+                from notification in VisibleNotifications(userId, departmentId)
+                join state in db.NotificationUserStates.Where(x => x.UserId == userId)
+                    on notification.NotificationId equals state.NotificationId into states
+                from state in states.DefaultIfEmpty()
+                where state == null || state.DismissedAt == null
+                select new { notification.NotificationId, State = state })
+            .ToListAsync(ct);
+
+        var updated = 0;
+        foreach (var item in notifications)
+        {
+            if (item.State is null)
+            {
+                db.NotificationUserStates.Add(new NotificationUserState
+                {
+                    UserId = userId,
+                    NotificationId = item.NotificationId,
+                    ReadAt = now
+                });
+                updated++;
+            }
+            else if (item.State.ReadAt is null)
+            {
+                item.State.ReadAt = now;
+                updated++;
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
         return new ReadAllNotificationsDto(updated, now);
     }
 
-    public async Task<UnreadNotificationsDto> UnreadCountAsync(Guid userId, CancellationToken ct) =>
-        new(await db.Notifications.AsNoTracking().CountAsync(x =>
-            x.UserId == userId && x.ReadAt == null && x.DismissedAt == null, ct));
+    public async Task<UnreadNotificationsDto> UnreadCountAsync(Guid userId, CancellationToken ct)
+    {
+        var departmentId = await GetDepartmentIdAsync(userId, ct);
+        var count = await VisibleNotifications(userId, departmentId).AsNoTracking()
+            .CountAsync(notification =>
+                !db.NotificationUserStates.Any(state =>
+                    state.UserId == userId && state.NotificationId == notification.NotificationId &&
+                    state.ReadAt != null) &&
+                !db.NotificationUserStates.Any(state =>
+                    state.UserId == userId && state.NotificationId == notification.NotificationId &&
+                    state.DismissedAt != null), ct);
+        return new UnreadNotificationsDto(count);
+    }
 
     public async Task DismissAsync(Guid userId, Guid notificationId, CancellationToken ct)
     {
-        var updated = await db.Notifications.Where(x => x.UserId == userId &&
-                x.NotificationId == notificationId && x.DismissedAt == null)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.DismissedAt, DateTime.UtcNow), ct);
-        if (updated != 0)
+        var departmentId = await GetDepartmentIdAsync(userId, ct);
+        if (!await VisibleNotifications(userId, departmentId).AnyAsync(
+                x => x.NotificationId == notificationId, ct))
+            throw new ApiException(404, "NOTIFICATION_NOT_FOUND", "Notification not found.");
+
+        var state = await FindStateAsync(userId, notificationId, ct);
+        if (state?.DismissedAt is not null)
             return;
 
-        // Repeated dismissal of one's own notification is safe, but ownership
-        // is never revealed for another user's ID.
-        if (!await db.Notifications.AsNoTracking().AnyAsync(x =>
-                x.UserId == userId && x.NotificationId == notificationId, ct))
-            throw new ApiException(404, "NOTIFICATION_NOT_FOUND", "Notification not found.");
+        if (state is null)
+        {
+            db.NotificationUserStates.Add(new NotificationUserState
+            {
+                UserId = userId,
+                NotificationId = notificationId,
+                DismissedAt = DateTime.UtcNow
+            });
+        }
+        else
+        {
+            state.DismissedAt = DateTime.UtcNow;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 
     private static NotificationDto ReadNotification(NpgsqlDataReader row) =>
@@ -79,16 +146,40 @@ public sealed class NotificationsService(OrchestraDbContext db)
             row.GetString(2),
             row.GetString(3),
             JsonDocument.Parse(row.GetString(4)).RootElement.Clone(),
-            row.IsDBNull(5) ? null : row.GetDateTime(5),
-            row.GetDateTime(6));
+            row.GetString(5),
+            row.IsDBNull(6) ? null : row.GetGuid(6),
+            row.IsDBNull(7) ? null : row.GetDateTime(7),
+            row.GetDateTime(8));
 
-    private static NotificationDto MapNotification(Notification notification) =>
+    private static NotificationDto MapNotification(Notification notification, DateTime? readAt) =>
         new(
             notification.NotificationId,
             notification.NotificationType,
             notification.Title,
             notification.Message,
             JsonDocument.Parse(notification.Data).RootElement.Clone(),
-            notification.ReadAt,
+            notification.ScopeType,
+            notification.DepartmentId,
+            readAt,
             notification.CreatedAt);
+
+    private IQueryable<Notification> VisibleNotifications(Guid userId, Guid? departmentId) =>
+        db.Notifications.Where(notification =>
+            (notification.ScopeType == "PERSONAL" && notification.UserId == userId) ||
+            (notification.ScopeType == "DEPARTMENT" && departmentId != null &&
+             notification.DepartmentId == departmentId) ||
+            notification.ScopeType == "GLOBAL");
+
+    private Task<Guid?> GetDepartmentIdAsync(Guid userId, CancellationToken ct) =>
+        db.AppUsers.AsNoTracking()
+            .Where(user => user.UserId == userId)
+            .Select(user => user.DepartmentId)
+            .SingleAsync(ct);
+
+    private Task<NotificationUserState?> FindStateAsync(
+        Guid userId,
+        Guid notificationId,
+        CancellationToken ct) =>
+        db.NotificationUserStates.SingleOrDefaultAsync(
+            state => state.UserId == userId && state.NotificationId == notificationId, ct);
 }

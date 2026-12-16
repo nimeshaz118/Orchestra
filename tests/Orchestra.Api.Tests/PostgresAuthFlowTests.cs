@@ -1164,6 +1164,9 @@ public sealed class PostgresAuthFlowTests
                     Path.Combine(migrations, "008_routing_policy_read_shape.sql"),
                     Path.Combine(migrations, "009_routing_policy_uniqueness_and_reads.sql"),
                     Path.Combine(migrations, "010_routing_policy_delete_feedback.sql"),
+                    Path.Combine(migrations, "011_conversation_chat.sql"),
+                    Path.Combine(migrations, "012_notification_dismissal_and_ai_cancellation.sql"),
+                    Path.Combine(migrations, "013_notification_scopes_and_user_state.sql"),
                     Path.Combine(migrations, "013_usage_timeseries.sql") })
                 {
                     await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(file), database);

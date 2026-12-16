@@ -7,7 +7,11 @@ public partial class Notification
 {
     public Guid NotificationId { get; set; }
 
-    public Guid UserId { get; set; }
+    public Guid? UserId { get; set; }
+
+    public Guid? DepartmentId { get; set; }
+
+    public string ScopeType { get; set; } = "PERSONAL";
 
     public string NotificationType { get; set; } = null!;
 
@@ -19,9 +23,7 @@ public partial class Notification
 
     public string? DeduplicationKey { get; set; }
 
-    public DateTime? ReadAt { get; set; }
-
     public DateTime CreatedAt { get; set; }
 
-    public virtual AppUser User { get; set; } = null!;
+    public virtual AppUser? User { get; set; }
 }
