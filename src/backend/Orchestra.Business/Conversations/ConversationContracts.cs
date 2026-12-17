@@ -1,7 +1,10 @@
+using System.Text.Json.Serialization;
+
 namespace Orchestra.Api.Modules.Conversations;
 
 public sealed record CreateConversationRequest(string? Title);
 public sealed record PatchConversationRequest(string? Title, bool? IsArchived, int Version);
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record SendMessageRequest(string? Content);
 public sealed record ConversationDto(Guid ConversationId, string Title, string Status,
     bool IsArchived, DateTime CreatedAt, DateTime UpdatedAt, int Version);

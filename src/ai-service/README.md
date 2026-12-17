@@ -1,5 +1,7 @@
 AI Service – Python Setup
 
+See the [Week 1 rehearsal and private planning contract](../../docs/week1.md) for the signed dry run, ranking rules and provider checks.
+
 This folder contains the Python AI service for the Orchestra project.
 
 The project uses **uv** to manage the Python version, virtual environment, and dependencies. Please use the commands in this guide so everyone works with the same dependency versions.

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
@@ -14,13 +15,12 @@ public sealed class ChatCredits(OrchestraDbContext db)
     public static decimal Credits(decimal usd, decimal creditsPerUsd) =>
         decimal.Ceiling(usd * creditsPerUsd * 100_000_000m) / 100_000_000m;
 
-    public async Task<CreditAccount?> FindAccountAsync(Guid? departmentId, CancellationToken ct) =>
-        await db.CreditAccounts.Where(x =>
+    internal static IQueryable<CreditAccount> AccountQuery(OrchestraDbContext db, Guid? departmentId) =>
+        db.CreditAccounts.Where(x =>
             x.ScopeType == "ORGANIZATION" ||
             (departmentId.HasValue && x.ScopeType == "DEPARTMENT" &&
              x.DepartmentId == departmentId))
-            .OrderByDescending(x => x.ScopeType == "DEPARTMENT")
-            .FirstOrDefaultAsync(ct);
+            .OrderByDescending(x => x.ScopeType == "DEPARTMENT");
 
     public async Task LockAccountAsync(Guid id, CancellationToken ct)
     {
@@ -49,12 +49,39 @@ public sealed class ChatCredits(OrchestraDbContext db)
 
     public void Reserve(CreditAccount account, AiRequest request, decimal amount, Guid userId)
     {
+        if (amount < 0) throw new ArgumentOutOfRangeException(nameof(amount));
         if (account.AvailableCredits < amount)
             throw new ApiException(422, "INSUFFICIENT_CREDITS", "Insufficient available credits.");
         account.AvailableCredits -= amount;
         account.ReservedCredits += amount;
         account.Version++;
         AddLedger(account, request, userId, "RESERVE", amount, -amount, amount);
+        Audit(request, "CHAT_RESERVED", amount, 0);
+    }
+
+    private void Audit(AiRequest request, string action, decimal amount, decimal released)
+    {
+        db.AuditLogs.Add(new AuditLog
+        {
+            AuditLogId = Guid.NewGuid(), ActorRoleCode = "SYSTEM", Action = action, TargetType = "AI_REQUEST",
+            TargetId = request.RequestId, CorrelationId = request.CorrelationId, Outcome = "SUCCESS",
+            OccurredAt = DateTime.UtcNow, NewValues = JsonSerializer.Serialize(new
+            {
+                request.Intent, request.SelectedModelId, request.ChatPricingId, request.Status, amount, released
+            }, JsonSerializerOptions.Web)
+        });
+    }
+
+    private async Task<RequestRoutingAttempt?> AttemptAsync(Guid requestId, CancellationToken ct) =>
+        await db.RequestRoutingAttempts.Where(a => a.RequestId == requestId)
+            .OrderByDescending(a => a.AttemptNumber).FirstOrDefaultAsync(ct);
+
+    private static void CompleteAttempt(RequestRoutingAttempt? attempt, string status, string? code)
+    {
+        if (attempt == null) return; // Pre-migration requests have no attempt.
+        attempt.Status = status;
+        attempt.CompletedAt = DateTime.UtcNow;
+        attempt.ErrorCode = code;
     }
 
     public async Task<decimal> CancelBeforeProviderAsync(Guid requestId,
@@ -103,6 +130,8 @@ public sealed class ChatCredits(OrchestraDbContext db)
         request.FailureCode = cancelled ? null : failureCode;
         request.CompletedAt = now;
         request.UpdatedAt = now;
+        CompleteAttempt(await AttemptAsync(requestId, ct), "FAILED", failureCode ?? "CANCELLED_BEFORE_PROVIDER");
+        Audit(request, "CHAT_RELEASED", 0, released);
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         return (released, cancelled);
@@ -124,7 +153,14 @@ public sealed class ChatCredits(OrchestraDbContext db)
 
         await LockAccountAsync(accountId, ct);
         var account = await db.CreditAccounts.SingleAsync(x => x.CreditAccountId == accountId, ct);
-        var price = await db.ModelPricings.AsNoTracking()
+        var attempt = await AttemptAsync(requestId, ct);
+        if (attempt?.PricingId != null &&
+            (attempt.PricingId != priceId || attempt.ModelId != request.SelectedModelId))
+            throw new InvalidOperationException("Usage does not match the reserved attempt.");
+        var price = attempt?.PricingId != null
+            ? new ModelPricing { InputCostPerMillionTokens = attempt.InputUsdPerMillion!.Value,
+                OutputCostPerMillionTokens = attempt.OutputUsdPerMillion!.Value }
+            : await db.ModelPricings.AsNoTracking()
             .SingleAsync(x => x.PricingId == priceId && x.ModelId == request.SelectedModelId, ct);
         var userId = await db.Conversations.AsNoTracking()
             .Where(x => x.ConversationId == request.ConversationId)
@@ -163,6 +199,9 @@ public sealed class ChatCredits(OrchestraDbContext db)
             request.FailureMessage = "The model finished without returning an answer. Try again with a new message key.";
         }
         request.CompletedAt = now;
+        CompleteAttempt(attempt, request.Status == "COMPLETED" ? "SUCCEEDED" : "FAILED",
+            cancelled ? "CANCELLED" : request.FailureCode);
+        Audit(request, "CHAT_SETTLED", charged, refund);
         Guid? messageId = null;
         if (text.Length > 0 && !emptyResponse)
         {
@@ -209,6 +248,8 @@ public sealed class ChatCredits(OrchestraDbContext db)
         request.FailureCode = "PROVIDER_USAGE_UNKNOWN";
         request.FailureMessage = "Confirm provider usage before releasing the reservation.";
         request.CompletedAt = DateTime.UtcNow;
+        CompleteAttempt(await AttemptAsync(requestId, ct), "UNKNOWN", request.FailureCode);
+        Audit(request, "CHAT_RECONCILIATION_REQUIRED", request.ChatReservedCredits, 0);
         if (partial.Length > 0)
         {
             db.AiResponses.Add(new AiResponse

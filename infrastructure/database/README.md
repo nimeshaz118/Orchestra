@@ -54,3 +54,10 @@ The public and privileged department reads, admin domain list, current profile a
 `GET /api/v1/super-admin/feature-flags` calls `ai_orchestration.api_list_feature_flags`. Configure flags in `ai_orchestration.platform_setting` with a `feature_flag.<key>` key, a JSON boolean `setting_value`, and `is_sensitive = FALSE`. The procedure returns the short key, enabled state, description, and last update timestamp in key order. A database with no matching settings returns `[]`.
 
 `GET /api/v1/notifications` calls `ai_orchestration.api_list_notifications` and returns visible notifications newest first: `PERSONAL` notifications assigned to that user, `DEPARTMENT` notifications assigned to their department, and `GLOBAL` notifications. Read and dismissed status is stored per user in `notification_user_state`, so changing one user's state does not affect other viewers. Apply `migrations/013_notification_scopes_and_user_state.sql` after `012_notification_dismissal_and_ai_cancellation.sql` to migrate existing personal notifications and install the scoped read procedure.
+
+## Sprint 5 planning
+
+Apply all migration files in filename order, including 011_credit_request_user_accounts_and_review.sql
+and both 013 scripts. Apply [014_planned_attempt.sql](migrations/014_planned_attempt.sql) once before
+starting the updated API. Historical rows retain null planning metadata. New attempts store the
+policy digest, price reference, version and rates so later catalog changes cannot change a bill.

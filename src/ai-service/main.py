@@ -1,8 +1,10 @@
 import asyncio
+import hmac
 import json
 import os
 import re
 from contextlib import closing
+from datetime import UTC, datetime
 from http.client import HTTPConnection, HTTPException as HttpClientError, HTTPSConnection
 from pathlib import Path
 from secrets import compare_digest
@@ -11,8 +13,10 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from dotenv import dotenv_values
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from pydantic import BaseModel, Field, TypeAdapter
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+
+from planning import PlanRequest, plan
 
 from chat_orchestration import (
     CancelChatRequest,
@@ -26,7 +30,6 @@ from chat_orchestration import (
     SelectedChat,
     complete_chat,
     select_chat,
-    stream_chat,
 )
 from provider_models import (
     MAX_RESPONSE_BYTES,
@@ -77,6 +80,37 @@ def require_service_token(authorization: Annotated[str | None, Header()] = None)
 
 
 ServiceToken = Annotated[str, Depends(require_service_token)]
+
+
+def plan_signature(token: str, direction: str, correlation: str, body: bytes) -> str:
+    prefix = f"orchestra.plan.v1/{direction}/{correlation}\n".encode()
+    return hmac.digest(token.encode(), prefix + body, "sha256").hex()
+
+
+@app.post("/internal/v1/plan")
+async def plan_chat(request: Request, token: ServiceToken, correlation_id: CorrelationId,
+                    x_plan_signature: Annotated[str | None, Header()] = None) -> Response:
+    # Sign the exact bytes. Never expose validation inputs, server settings or credentials.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 2_000_000:
+            raise HTTPException(413, "Plan too large.")
+        body.extend(chunk)
+    signature = plan_signature(token, "request", correlation_id, bytes(body))
+    if not compare_digest(signature.encode(), (x_plan_signature or "").encode()):
+        raise HTTPException(401, "Invalid plan signature.")
+    try:
+        value = PlanRequest.model_validate_json(body, by_alias=True, by_name=False)
+    except ValidationError:
+        raise HTTPException(422, "Invalid plan snapshot.") from None
+    if str(value.correlation_id) != correlation_id:
+        raise HTTPException(422, "Invalid correlation.")
+    decision = plan(value, datetime.now(UTC))
+    data = decision.model_dump_json(by_alias=True).encode()
+    return Response(data, media_type="application/json",
+                    status_code={"STALE_POLICY": 409, "NO_ELIGIBLE_MODEL": 422}.get(decision.error, 200),
+                    headers={"Cache-Control": "no-store", "X-Correlation-Id": correlation_id,
+                             "X-Plan-Signature": plan_signature(token, "decision", correlation_id, data)})
 
 
 def load_chat_models(body: ChatRequest, token: str, correlation_id: str) -> list[ChatCatalogModel]:
@@ -137,7 +171,7 @@ async def generate_chat_stream(body: ChatRequest, token: ServiceToken,
             # A selection or catalog failure occurs before any provider operation.
             error.headers = {**(error.headers or {}), "X-Orchestra-Provider-Started": "false"}
         raise
-    return ChatStreamResponse(stream_chat(generations, generation, chat), media_type="text/event-stream",
+    return ChatStreamResponse(generations, generation, chat, media_type="text/event-stream",
                               headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
                                        "X-Correlation-Id": correlation_id})
 

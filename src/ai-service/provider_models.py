@@ -255,12 +255,15 @@ class ProviderChatResult:
 
 
 def read_usage(raw: object, response_id: str | None) -> ProviderUsage | None:
-    if not isinstance(raw, dict):
+    if raw is None:
         return None
+    if not isinstance(raw, dict):
+        raise ProviderError(502, "The provider returned malformed usage.")
     input_tokens = raw.get("prompt_tokens")
     output_tokens = raw.get("completion_tokens")
-    if type(input_tokens) is not int or type(output_tokens) is not int or min(input_tokens, output_tokens) < 0:
-        return None
+    if type(input_tokens) is not int or type(output_tokens) is not int or not (
+            0 <= input_tokens <= 2_147_483_647 and 0 <= output_tokens <= 2_147_483_647):
+        raise ProviderError(502, "The provider returned malformed usage.")
     return ProviderUsage(input_tokens=input_tokens, output_tokens=output_tokens, provider_usage_id=response_id)
 
 

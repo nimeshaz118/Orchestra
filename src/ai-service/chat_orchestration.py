@@ -345,6 +345,10 @@ async def stream_chat(registry: Generations, generation: Generation,
                     if chunk is None:
                         break
                     response_id = chunk.response_id
+                    if generation.usage is not None and (chunk.text or (
+                            chunk.usage is not None and chunk.usage != generation.usage)):
+                        generation.usage = None
+                        raise ProviderError(502, "Inconsistent provider usage.")
                     if chunk.usage is not None:
                         generation.usage = chunk.usage
                     if generation.cancel_reason:
@@ -397,6 +401,17 @@ async def stream_chat(registry: Generations, generation: Generation,
 
 
 class ChatStreamResponse(StreamingResponse):
+    def __init__(self, registry: Generations, generation: Generation, chat: SelectedChat | None, **kwargs):
+        self.registry = registry
+        self.generation = generation
+        super().__init__(stream_chat(registry, generation, chat), **kwargs)
+
     async def stream_response(self, send) -> None:
-        async with aclosing(self.body_iterator):
-            await super().stream_response(send)
+        try:
+            async with aclosing(self.body_iterator):
+                await super().stream_response(send)
+        finally:
+            # A disconnect while sending response headers occurs before the generator's first iteration.
+            if self.registry.active.get(self.generation.request_id) is self.generation:
+                self.generation.cancel("client_disconnected")
+                self.registry.finish(self.generation)

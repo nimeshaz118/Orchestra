@@ -19,12 +19,10 @@ public sealed class ChatRequestStateService(OrchestraDbContext db)
 
     public async Task RecordSelectionAsync(Guid requestId, ChatModelCandidate candidate, CancellationToken ct)
     {
-        var saved = await db.AiRequests.Where(x => x.RequestId == requestId &&
-                x.Status == "PROCESSING" && x.SelectedModelId == null)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.SelectedModelId, candidate.ModelId)
-                .SetProperty(x => x.ChatPricingId, candidate.PricingId)
-                .SetProperty(x => x.UpdatedAt, DateTime.UtcNow), ct);
+        var saved = await db.RequestRoutingAttempts.Where(x => x.RequestId == requestId &&
+                x.Status == "SELECTED" && x.ModelId == candidate.ModelId && x.PricingId == candidate.PricingId &&
+                x.Request.Status == "PROCESSING" && x.Request.SelectedModelId == candidate.ModelId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, "SENT"), ct);
         if (saved != 1)
             throw new InvalidOperationException("The selected chat model could not be recorded.");
     }

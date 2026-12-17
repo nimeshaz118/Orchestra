@@ -61,6 +61,8 @@ builder.Services.AddScoped<ModelsService>();
 builder.Services.AddScoped<ConversationsService>();
 builder.Services.AddScoped<ChatCredits>();
 builder.Services.AddScoped<ChatPreparationService>();
+builder.Services.AddScoped<ChatPlanningService>();
+builder.Services.AddHttpClient<IChatPlanClient, ChatPlanClient>("private-ai");
 builder.Services.AddScoped<ChatRequestStateService>();
 builder.Services.AddScoped<ChatStreamService>();
 builder.Services.AddScoped<NotificationsService>();

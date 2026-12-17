@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from main import CatalogTestRequest, app, require_service_token, run_catalog_test
+from main import ReadinessProvider, CatalogTestRequest, app, require_service_token, run_catalog_test
 from provider_models import MAX_RESPONSE_BYTES, ProviderError, PublicHTTPSConnection
 
 CATALOG_URL = "https://provider.example.test/custom/v2"
@@ -112,6 +112,41 @@ class CatalogTests(unittest.TestCase):
             response = client.get("/health/ready", headers=headers)
             self.assertEqual(response.status_code, 503)
             self.assertEqual(response.json(), {"status": "unready", "eligibleProviderCount": 0})
+
+    def test_nvidia_and_openrouter_model_list_checks_are_separate(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import provider_smoke
+
+        rows = [self.request_body(baseUrl=f"https://{host}/v1", modelKeys=["fixture"])
+                for host in ("integrate.api.nvidia.com", "openrouter.ai")]
+        with patch("provider_smoke.request_catalog", return_value=json.dumps(rows).encode()), \
+                patch("provider_smoke.load_dotenv"), patch("sys.argv", ["provider_smoke", "--check"]):
+            for statuses, expected in [([True, True], 0), ([False, True], 1), ([False, False], 1)]:
+                output = StringIO()
+                with patch("provider_smoke.provider_is_ready", side_effect=statuses), redirect_stdout(output):
+                    self.assertEqual(provider_smoke.main(), expected)
+                checks = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["ready"] for row in checks], statuses)
+                self.assertFalse(any(row["generationTested"] for row in checks))
+                self.assertNotIn("provider-token", output.getvalue())
+        self.connection.assert_not_called()
+
+    def test_two_provider_preflight_and_health_matrix(self):
+        providers = [ReadinessProvider(baseUrl="https://" + host + "/v1", credentialReference=None,
+                                       timeoutSeconds=5, modelKeys=["test"])
+                     for host in ("integrate.api.nvidia.com", "openrouter.ai")]
+        headers = {"Authorization": "Bearer internal-token"}
+        with patch("main.load_readiness_providers", return_value=providers), TestClient(app) as client:
+            self.assertEqual(client.get("/health/ready", headers={"Authorization": "Bearer bad"}).status_code, 401)
+            for count in (2, 1, 0):
+                with patch("main.provider_is_ready", side_effect=lambda item: item in providers[:count]):
+                    ready = client.get("/health/ready", headers=headers)
+                    self.assertEqual(ready.status_code, 200 if count else 503)
+                    self.assertEqual(ready.json(), {"status": "ready" if count else "unready",
+                                                    "eligibleProviderCount": count})
+                    self.assertEqual(client.get("/health/live", headers=headers).status_code, 200)
+        self.connection.assert_not_called()
 
     def test_readiness_is_unavailable_without_catalog_configuration(self):
         with patch.dict(os.environ, {"ORCHESTRA_API_BASE_URL": ""}), TestClient(app) as client:

@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from fastapi import HTTPException
 from langchain_core.messages import HumanMessage
 
-from main import PROVIDER_ENV_FILE, READINESS_PROVIDERS, registered_endpoint, request_catalog
+from main import PROVIDER_ENV_FILE, READINESS_PROVIDERS, provider_is_ready, registered_endpoint, request_catalog
 from provider_models import ProviderCall, ProviderChatAdapter, ProviderError, ProviderUsage
 
 SMOKE_MAX_OUTPUT_TOKENS = 64
@@ -65,10 +65,24 @@ def smoke(adapter: ProviderChatAdapter, provider: str) -> bool:
     return full_passed and stream_passed
 
 
+def check_access(providers) -> bool:
+    """Verify an approved model is listed at each host without generating a completion."""
+    both_ready = True
+    for host in ("integrate.api.nvidia.com", "openrouter.ai"):
+        records = [p for p in providers if urlsplit(p.base_url).hostname == host and p.model_keys]
+        ready = any(item.credential_reference and provider_is_ready(item) for item in records)
+        print(json.dumps({"provider": host, "mode": "model-list", "enabledRecords": len(records),
+                          "ready": ready, "generationTested": False}))
+        both_ready &= ready
+    return both_ready
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="List enabled catalog models without contacting providers.")
+    mode.add_argument("--check", "--check-access", action="store_true",
+                      help="Check NVIDIA and OpenRouter model listings without sending chat prompts.")
     mode.add_argument("--live", action="store_true", help="Send one full and one streamed request to the chosen model.")
     parser.add_argument("--provider", help="Approved provider hostname as shown by --list.")
     parser.add_argument("--model", help="Approved provider model key as shown by --list.")
@@ -91,6 +105,9 @@ def main() -> int:
     except (OSError, HttpClientError, ValueError):
         print("Catalog unavailable. Check that the .NET API, database, and service authentication are ready.")
         return 1
+
+    if args.check:
+        return 0 if check_access(providers) else 1
 
     if args.list:
         for provider in providers:

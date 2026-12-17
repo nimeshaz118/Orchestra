@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import unittest
@@ -7,10 +8,11 @@ from threading import Event
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from chat_orchestration import ChatCatalogModel, Generations
-from main import app, load_chat_models
+from chat_orchestration import ChatCatalogModel, ChatRequest, ChatStreamResponse, Generations, select_chat, stream_chat
+from main import app, load_chat_models, registered_endpoint
 
 
 HEADERS = {"Authorization": "Bearer svc-token", "X-Correlation-Id": "chat-test"}
@@ -186,6 +188,26 @@ class PrivateChatTests(unittest.TestCase):
                 self.assertEqual(sent[3]["Authorization"], "Bearer mock-provider-key")
                 self.assertNotIn("mock-provider-key", sent[2])
 
+    def test_missing_usage_and_malformed_usage_have_distinct_outcomes(self):
+        for raw, expected, category in [(None, 200, "PROVIDER_USAGE_UNAVAILABLE"),
+                                        ({"prompt_tokens": True, "completion_tokens": 3}, 502, "PROVIDER_RESPONSE_ERROR"),
+                                        ({"prompt_tokens": -1, "completion_tokens": 3}, 502, "PROVIDER_RESPONSE_ERROR")]:
+            self.body["requestId"] = str(uuid4())
+            self.provider_reply.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "OK"}}], "usage": raw}).encode()
+            response = self.chat()
+            self.assertEqual(response.status_code, expected)
+            self.assertEqual(response.json()["safeErrorCategory"], category)
+            self.assertIsNone(response.json()["usage"])
+
+    def test_conflicting_stream_usage_has_one_error_and_no_debit_evidence(self):
+        self.set_lines({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}, b"\n",
+                       {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 5}}, b"\n")
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.text.count("event: error"), 1)
+        self.assertNotIn("event: usage", response.text)
+        self.assertNotIn("event: completed", response.text)
+
     def test_stream_with_only_interim_usage_keeps_billing_uncertain(self):
         self.set_lines({"id": "partial-usage", "choices": [{"delta": {"content": "OK"}}],
                         "usage": {"prompt_tokens": 3, "completion_tokens": 0}}, b"\n",
@@ -196,6 +218,24 @@ class PrivateChatTests(unittest.TestCase):
         self.assertIn('"providerResponseId":"partial-usage"', response.text)
         self.assertIn('"finishReason":"length"', response.text)
         self.assertNotIn("event: usage", response.text)
+
+    def test_disconnect_closes_reader_and_frees_registry(self):
+        registry = Generations()
+        request = ChatRequest.model_validate(self.body)
+        chat = select_chat(request, self.catalog.return_value, registered_endpoint)
+        generation = registry.start(request.request_id)
+        self.set_lines({"choices": [{"delta": {"content": "partial"}}]}, b"\n")
+
+        async def disconnect():
+            stream = stream_chat(registry, generation, chat)
+            self.assertTrue((await anext(stream)).startswith("event: model"))
+            self.assertTrue((await anext(stream)).startswith("event: token"))
+            await stream.aclose()
+
+        asyncio.run(disconnect())
+        self.connection.return_value.close.assert_called_once()
+        self.assertEqual(registry.active, {})
+        self.assertEqual(registry.cancel(request.request_id, "user_cancelled").state, "cancelled")
 
     def test_stream_uses_backup_when_primary_credential_is_unavailable(self):
         backup = str(uuid4())
@@ -266,6 +306,10 @@ class PrivateChatTests(unittest.TestCase):
             self.assertTrue(cancellation["providerStarted"])
             self.assertIn('event: cancelled\ndata: {"partialOutput":"Partial","usage":null,"providerStarted":true}',
                           stream.result(4).text)
+        output = stream.result().text
+        self.assertEqual(output.count("event: cancelled"), 1)
+        self.assertNotIn("event: completed", output)
+        self.assertNotIn("event: error", output)
         repeat = self.cancel().json()
         self.assertEqual(repeat["state"], "cancelled")
         self.assertEqual(repeat["partialOutput"], "Partial")
@@ -291,3 +335,36 @@ class PrivateChatTests(unittest.TestCase):
         self.assertEqual(response.json()["completionStatus"], "cancelled")
         self.assertIsNone(response.json()["usage"])
         self.assertEqual(self.cancel().json()["state"], "cancelled")
+
+
+class RegistryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_during_headers_releases_active_slot(self):
+        registry = Generations()
+        generation = registry.start(uuid4())
+
+        async def disconnect(_):
+            raise OSError("closed")
+
+        with self.assertRaises(OSError):
+            await ChatStreamResponse(registry, generation, None).stream_response(disconnect)
+        self.assertFalse(registry.active)
+        self.assertEqual(generation.cancel_reason, "client_disconnected")
+        self.assertEqual(registry.cancel(generation.request_id, "user_cancelled").state, "cancelled")
+
+    async def test_active_pending_and_completed_registries_are_bounded(self):
+        registry = Generations()
+        registry.max_active = registry.max_pending = registry.max_finished = 1
+        first = registry.start(uuid4())
+        with self.assertRaises(HTTPException) as error:
+            registry.start(uuid4())
+        self.assertEqual(error.exception.status_code, 503)
+        registry.finish(first)
+        registry.cancel(uuid4(), "timeout")
+        last = uuid4()
+        registry.cancel(last, "administrative")
+        self.assertEqual(list(registry.pending), [last])
+        generation = registry.start(last)
+        self.assertEqual(generation.cancel_reason, "administrative")
+        registry.finish(generation)
+        self.assertEqual(list(registry.finished), [last])
+        self.assertFalse(registry.active)

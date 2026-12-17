@@ -33,6 +33,7 @@ services:
       - ./infrastructure/database/migrations/012_notification_dismissal_and_ai_cancellation.sql:/docker-entrypoint-initdb.d/012_notification_dismissal_and_ai_cancellation.sql:ro
       - ./infrastructure/database/migrations/013_notification_scopes_and_user_state.sql:/docker-entrypoint-initdb.d/013_notification_scopes_and_user_state.sql:ro
       - ./infrastructure/database/migrations/013_usage_timeseries.sql:/docker-entrypoint-initdb.d/013_usage_timeseries.sql:ro
+      - ./infrastructure/database/migrations/014_planned_attempt.sql:/docker-entrypoint-initdb.d/014_planned_attempt.sql:ro
 
 volumes:
   postgres_data:

@@ -17,6 +17,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
         var answer = new StringBuilder();
         int? input = null, output = null;
         var dispatch = chat.Dispatch;
+        var submitted = false;
         try
         {
             await emit("request", new { requestId = chat.RequestId }, disconnected);
@@ -48,10 +49,11 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 recentHistory = dispatch.History,
                 permittedModelCandidates = dispatch.Candidates.Select(candidate =>
                     new { candidate.ModelId, candidate.ProviderId, candidate.ContextLimit }),
-                routingPolicy = new { allowFallback = true },
+                routingPolicy = new { allowFallback = false },
                 serviceRestrictions = new { dispatch.DepartmentId, dispatch.MaxInputTokens },
                 dispatch.MaxOutputTokens
             });
+            submitted = true;
             using var upstream = await client.SendAsync(message,
                 HttpCompletionOption.ResponseHeadersRead, disconnected);
             if (!upstream.IsSuccessStatusCode)
@@ -107,8 +109,8 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                         await emit("model", new { modelId, displayName = selected.DisplayName }, disconnected);
                         break;
                     case "token":
-                        if (selected is null)
-                            throw new InvalidOperationException("The private service sent output before selecting a model.");
+                        if (selected is null || input.HasValue)
+                            throw new InvalidOperationException("The private service sent output out of order.");
                         var text = data.GetProperty("text").GetString() ?? "";
                         if (answer.Length + text.Length > 200_000)
                             throw new InvalidOperationException("Provider reply exceeds storage limit.");
@@ -116,6 +118,8 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                         await emit("token", new { text }, disconnected);
                         break;
                     case "usage":
+                        if (selected is null || input.HasValue)
+                            throw new InvalidOperationException("Unexpected provider usage.");
                         input = data.GetProperty("inputTokens").GetInt32();
                         output = data.GetProperty("outputTokens").GetInt32();
                         break;
@@ -130,8 +134,12 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                         if (data.TryGetProperty("usage", out var reported) &&
                             reported.ValueKind == JsonValueKind.Object)
                         {
-                            input = reported.GetProperty("inputTokens").GetInt32();
-                            output = reported.GetProperty("outputTokens").GetInt32();
+                            var finalInput = reported.GetProperty("inputTokens").GetInt32();
+                            var finalOutput = reported.GetProperty("outputTokens").GetInt32();
+                            if (input.HasValue && (input != finalInput || output != finalOutput))
+                                throw new InvalidOperationException("Conflicting provider usage.");
+                            input = finalInput;
+                            output = finalOutput;
                         }
                         break;
                     case "error":
@@ -191,6 +199,11 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             if (dispatch is null)
             {
                 logger.LogWarning(error, "Could not replay chat request {RequestId}", chat.RequestId);
+                return;
+            }
+            if (!submitted)
+            {
+                await credits.CancelBeforeProviderAsync(chat.RequestId, confirmedNoProvider: true, CancellationToken.None);
                 return;
             }
             logger.LogWarning(error, "Chat request {RequestId} needs reconciliation", chat.RequestId);

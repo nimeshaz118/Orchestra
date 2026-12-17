@@ -67,20 +67,7 @@ Migration `004_routing_policies.sql` adds:
   report whether it deleted a policy, found an already-deleted policy, or found
   no policy.
 
-The existing `model_selection_policy` remains the scope-level ranking-weight
-configuration; `routing_policy` is the per-model eligibility configuration.
-Existing `ai_request` and `request_routing_attempt` records are unchanged in
-this migration. They currently do not persist a task category, so adding that
-execution-history field belongs to the Python/database coordination work.
-
-## List Agent follow-up
-
-Python should read enabled policies, apply model/provider availability,
-department, privacy, capability, context, budget, credit, and model-status
-constraints first, and only then rank the eligible models. Ranking remains
-separate for `GENERAL_PURPOSE` and `CODING`.
-
-The repository does not yet approve final ranking weights, normalization,
-measurement windows, minimum sample sizes, or new-model treatment. Those
-decisions must be agreed before implementing List Agent ranking or metrics
-aggregation procedures.
+Migration 006_routing_policy_delete.sql removes the legacy model_selection_policy table.
+Sprint 5 uses routing_policy and category-specific model_performance_metrics. The request stores
+its intent and the attempt records its policy digest and price snapshot. See the
+[Week 1 decision record and test fixtures](week1.md) for precedence and proposed ranking defaults.

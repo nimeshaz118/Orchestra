@@ -15,6 +15,14 @@ public partial class OrchestraDbContext
             entity.Property(x => x.IsArchived).HasColumnName("is_archived");
             entity.Property(x => x.Version).HasColumnName("version");
         });
+        modelBuilder.Entity<RequestRoutingAttempt>(entity =>
+        {
+            entity.Property(x => x.PolicyVersion).HasMaxLength(64).IsFixedLength().HasColumnName("policy_version");
+            entity.Property(x => x.PricingId).HasColumnName("pricing_id");
+            entity.Property(x => x.PricingVersion).HasColumnName("pricing_version");
+            entity.Property(x => x.InputUsdPerMillion).HasPrecision(20, 8).HasColumnName("input_usd_per_million");
+            entity.Property(x => x.OutputUsdPerMillion).HasPrecision(20, 8).HasColumnName("output_usd_per_million");
+        });
         modelBuilder.Entity<AiRequest>(entity =>
         {
             entity.Property(x => x.PromptHash).HasMaxLength(64).IsFixedLength().HasColumnName("prompt_hash");

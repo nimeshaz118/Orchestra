@@ -19,7 +19,14 @@ dotnet user-secrets set "AiChat:MaxOutputTokens" "512" --project src/backend/Orc
 
 Set the **same** `ORCHESTRA_AI_SERVICE_TOKEN` in `src/ai-service/.env`, set `ORCHESTRA_API_BASE_URL=http://localhost:5000` for the local .NET API, and add a provider key such as `NVIDIA_API_KEY_PRIMARY`. Never commit the .env file. Provider DB rows hold `credential_reference=NVIDIA_API_KEY_PRIMARY`, not the key value.
 
-`1 USD = 1000 credits` is provisional. .NET orders eligible, affordable candidates by routing policy and reserves enough credits for any model it sends to Python. Python validates the candidates against the catalog and can skip a model whose local configuration fails validation. .NET records the selected model, charges its price for confirmed usage, and releases the rest of the reservation. If the provider cannot report usage or the browser disconnects, the request is marked `RECONCILIATION_REQUIRED` and its reservation remains until a reconciliation workflow confirms actual billing. Coordinate this workflow with the credit/AI-request owner before production use.
+Apply all remaining 011–013 scripts and [migration 014](../infrastructure/database/migrations/014_planned_attempt.sql)
+before running the API. For NVIDIA and OpenRouter, use matching credential references and environment variables.
+Check the registered providers through the Super Admin provider test endpoint within 24 hours of use.
+A coding model also needs a CODING policy and the coding capability. Set a context limit for every model.
+
+The [Week 1 planning contract](week1.md) uses a signed dry run before reservation. A real message
+reserves only the selected model's bound and sends that model to Python after commit. The conversion
+rate in this example is provisional. Confirmed usage is billed at the frozen rates.
 
 Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/requests/{requestId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
 

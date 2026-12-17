@@ -145,7 +145,7 @@ public sealed class CreditsService(OrchestraDbContext db)
                 policy.WarningThresholdPercent, policy.CriticalThresholdPercent));
     }
 
-    private static (DateTime PeriodStart, DateTime ResetAt) GetPeriod(
+    internal static (DateTime PeriodStart, DateTime ResetAt) GetPeriod(
         string periodType, DateTime now)
     {
         var utcNow = DateTime.SpecifyKind(now, DateTimeKind.Utc);

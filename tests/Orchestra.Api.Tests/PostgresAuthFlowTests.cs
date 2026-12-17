@@ -990,13 +990,6 @@ public sealed class PostgresAuthFlowTests
         await using (var database = new NpgsqlConnection(connection))
         {
             await database.OpenAsync();
-            var migrations = Path.GetDirectoryName(FindSchemaFile())!;
-            foreach (var file in new[] { "011_conversation_chat.sql", "011_credit_request_user_accounts_and_review.sql",
-                "012_notification_dismissal_and_ai_cancellation.sql" })
-            {
-                await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(migrations, file)), database);
-                await apply.ExecuteNonQueryAsync();
-            }
             await using var seed = new NpgsqlCommand("""
                 INSERT INTO ai_orchestration.department (department_id, department_name) VALUES (@departmentId, 'Chat test');
                 INSERT INTO ai_orchestration.app_user
@@ -1017,6 +1010,7 @@ public sealed class PostgresAuthFlowTests
                 VALUES (gen_random_uuid(), @primary, 1, 10, 20, now()), (@backupPriceId, @backup, 1, 3, 5, now());
                 INSERT INTO ai_orchestration.credit_account (scope_type, department_id, available_credits)
                 VALUES ('DEPARTMENT', @departmentId, 100);
+                CALL ai_orchestration.api_record_provider_health_check(@providerId, now(), true, 200::bigint, NULL);
                 """, database);
             seed.Parameters.AddWithValue("departmentId", departmentId);
             seed.Parameters.AddWithValue("userId", userId);
@@ -1035,11 +1029,13 @@ public sealed class PostgresAuthFlowTests
         configuration["AiService:ServiceToken"] = "test-service-token";
         configuration["AiChat:MaxOutputTokens"] = "64";
         var credits = new ChatCredits(db);
-        var preparation = new ChatPreparationService(db, credits, configuration);
+        var preparation = new ChatPreparationService(db, credits,
+            new ChatPlanningService(db, new TestPlanner(backup), configuration));
         var prepared = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
         var saved = await db.AiRequests.AsNoTracking().SingleAsync();
-        Assert.Null(saved.SelectedModelId);
-        Assert.Equal(40.32m, saved.ChatReservedCredits);
+        Assert.Equal(backup, saved.SelectedModelId);
+        Assert.Equal(0.407m, saved.ChatReservedCredits); // (29 × 3 + 64 × 5) × 1000 / 1M
+        Assert.Equal("SELECTED", (await db.RequestRoutingAttempts.AsNoTracking().SingleAsync()).Status);
 
         using var handler = new ChatSelectionHandler(
             $$"""
@@ -1071,7 +1067,7 @@ public sealed class PostgresAuthFlowTests
         Assert.Equal("Hello", sent.GetProperty("message").GetString());
         Assert.Empty(sent.GetProperty("recentHistory").EnumerateArray());
         Assert.Equal(departmentId, sent.GetProperty("serviceRestrictions").GetProperty("departmentId").GetGuid());
-        Assert.Equal(new[] { primary, backup }, sent.GetProperty("permittedModelCandidates")
+        Assert.Equal(new[] { backup }, sent.GetProperty("permittedModelCandidates")
             .EnumerateArray().Select(candidate => candidate.GetProperty("modelId").GetGuid()));
 
         saved = await db.AiRequests.AsNoTracking().SingleAsync();
@@ -1108,6 +1104,20 @@ public sealed class PostgresAuthFlowTests
         Assert.Equal(1, await db.UsageRecords.CountAsync());
     });
 
+    private sealed class TestPlanner(Guid modelId) : IChatPlanClient
+    {
+        public Task<PlanDecision> PlanAsync(PlanSnapshot snapshot, CancellationToken ct)
+        {
+            var c = snapshot.Candidates.Single(x => x.ModelId == modelId);
+            return Task.FromResult(new PlanDecision("v1", "routing-v1", snapshot.RequestId, snapshot.CorrelationId,
+                snapshot.PolicyVersion, new("GENERAL_PURPOSE", ["chat"], "low", "GENERAL_ACTION"),
+                snapshot.InputBound, snapshot.MaxOutputTokens,
+                [new(c.ModelId, c.ProviderId, c.PolicyId, c.PricingId, c.PricingVersion,
+                    c.Bound(snapshot.InputBound, snapshot.MaxOutputTokens, snapshot.CreditsPerUsd), 1, "BALANCED_SCORE")],
+                [], null));
+        }
+    }
+
     private sealed class ChatSelectionHandler(string stream) : HttpMessageHandler
     {
         internal string Stream { get; set; } = stream;
@@ -1127,7 +1137,8 @@ public sealed class PostgresAuthFlowTests
         }
     }
 
-    private static async Task WithDatabaseAsync(Func<string, Task> test)
+    internal static async Task WithDatabaseAsync(Func<string, Task> test,
+        Func<string, Task>? beforeAttemptMigration = null)
     {
         var source = Environment.GetEnvironmentVariable("ORCHESTRA_TEST_ADMIN_CONNECTION") ??
             new ConfigurationBuilder().AddUserSecrets(typeof(Program).Assembly, optional: true)
@@ -1149,26 +1160,10 @@ public sealed class PostgresAuthFlowTests
                 await database.OpenAsync();
                 var baseline = FindSchemaFile();
                 var migrations = Path.GetDirectoryName(baseline)!;
-                foreach (var file in new[] { baseline, Path.Combine(migrations, "002_user_avatar.sql"),
-                    Path.Combine(migrations, "003_api_stored_procedures.sql"),
-                    Path.Combine(migrations, "004_model_creation_procedure.sql"),
-                    Path.Combine(migrations, "004_platform_setting_procedures.sql"),
-                    Path.Combine(migrations, "004_provider_read_procedures.sql"),
-                    Path.Combine(migrations, "004_routing_policies.sql"),
-                    Path.Combine(migrations, "004_super_admin_feature_flags.sql"),
-                    Path.Combine(migrations, "005_platform_setting_apply_flag.sql"),
-                    Path.Combine(migrations, "005_provide_health_&_Maintenanace.sql"),
-                    Path.Combine(migrations, "006_provider_diagnostic_adapters.sql"),
-                    Path.Combine(migrations, "006_routing_policy_delete.sql"),
-                    Path.Combine(migrations, "007_routing_policy_patch_and_deleted_reads.sql"),
-                    Path.Combine(migrations, "008_routing_policy_read_shape.sql"),
-                    Path.Combine(migrations, "009_routing_policy_uniqueness_and_reads.sql"),
-                    Path.Combine(migrations, "010_routing_policy_delete_feedback.sql"),
-                    Path.Combine(migrations, "011_conversation_chat.sql"),
-                    Path.Combine(migrations, "012_notification_dismissal_and_ai_cancellation.sql"),
-                    Path.Combine(migrations, "013_notification_scopes_and_user_state.sql"),
-                    Path.Combine(migrations, "013_usage_timeseries.sql") })
+                foreach (var file in Directory.EnumerateFiles(migrations, "*.sql").Order(StringComparer.Ordinal))
                 {
+                    if (beforeAttemptMigration != null && Path.GetFileName(file) == "014_planned_attempt.sql")
+                        await beforeAttemptMigration(testBuilder.ConnectionString);
                     await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(file), database);
                     await apply.ExecuteNonQueryAsync();
                 }
