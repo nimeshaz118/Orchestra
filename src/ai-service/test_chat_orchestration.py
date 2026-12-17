@@ -74,17 +74,20 @@ class PrivateChatTests(unittest.TestCase):
 
     def test_complete_chat_returns_usage_and_rejects_duplicate_request(self):
         self.provider_reply.read.return_value = (
-            b'{"id":"response-1","choices":[{"message":{"content":"Next step."}}],'
+            b'{"id":"response-1","choices":[{"message":{"content":"Next step."},"finish_reason":"stop"}],'
             b'"usage":{"prompt_tokens":7,"completion_tokens":3}}'
         )
         response = self.chat()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["X-Correlation-Id"], HEADERS["X-Correlation-Id"])
-        self.assertEqual(response.json(), {
+        result = response.json()
+        self.assertGreaterEqual(result.pop("providerLatencyMs"), 0)
+        self.assertEqual(result, {
             "requestId": self.request_id, "answer": "Next step.",
             "selectedModelId": self.model, "selectedProviderId": self.provider,
             "usage": {"inputTokens": 7, "outputTokens": 3, "providerUsageId": "response-1"},
             "completionStatus": "completed", "safeErrorCategory": None,
+            "providerResponseId": "response-1", "finishReason": "stop",
         })
         method, path, sent, _ = self.connection.return_value.request.call_args.args
         self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
@@ -127,6 +130,7 @@ class PrivateChatTests(unittest.TestCase):
 
     def test_stream_normalizes_model_tokens_usage_and_completion(self):
         self.set_lines({"id": "response-1", "choices": [{"delta": {"content": "Hello"}}]}, b"\n",
+                       {"choices": [{"delta": {}, "finish_reason": "stop"}]}, b"\n",
                        {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}, b"\n",
                        b"data: [DONE]\n", b"\n")
         response = self.chat("/internal/chat/stream")
@@ -135,7 +139,63 @@ class PrivateChatTests(unittest.TestCase):
         self.assertEqual([line for line in response.text.splitlines() if line.startswith("event:")],
                          ["event: model", "event: token", "event: usage", "event: completed"])
         self.assertIn('data: {"inputTokens":2,"outputTokens":1,"providerUsageId":"response-1"}', response.text)
-        self.assertIn('data: {"status":"completed"}', response.text)
+        completion = json.loads(response.text.split("event: completed\ndata: ")[1].splitlines()[0])
+        self.assertGreaterEqual(completion.pop("providerLatencyMs"), 0)
+        self.assertEqual(completion, {"status": "completed", "providerResponseId": "response-1",
+                                      "finishReason": "stop"})
+
+    def test_nvidia_and_openai_compatible_options_share_the_chat_contract(self):
+        for host, reference, final_chunk in (
+            ("nvidia.example.test", "NVIDIA_TEST_API_KEY", {"choices": []}),
+            ("compatible.example.test", "COMPATIBLE_TEST_API_KEY", {}),
+        ):
+            with self.subTest(provider=host), patch.dict(os.environ, {reference: "mock-provider-key"}):
+                model, provider = str(uuid4()), str(uuid4())
+                self.body["permittedModelCandidates"] = [{"modelId": model, "providerId": provider}]
+                self.catalog.return_value = [ChatCatalogModel.model_validate(self.catalog_payload | {
+                    "baseUrl": f"https://{host}/v1", "credentialReference": reference,
+                    "modelId": model, "providerId": provider,
+                })]
+                usage = {"prompt_tokens": 5, "completion_tokens": 1}
+                self.provider_reply.read.return_value = json.dumps({
+                    "id": "provider-full-id", "usage": usage,
+                    "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+                }).encode()
+                self.body["requestId"] = str(uuid4())
+                full = self.chat()
+                self.assertEqual(full.status_code, 200)
+                self.assertEqual(full.json()["providerResponseId"], "provider-full-id")
+                self.assertEqual(full.json()["finishReason"], "stop")
+                self.assertEqual(full.json()["usage"]["inputTokens"], 5)
+                self.assertNotIn("mock-provider-key", full.text)
+
+                self.body["requestId"] = str(uuid4())
+                self.set_lines(b": provider keepalive\n", b"\n",
+                               {"id": "provider-stream-id", "choices": [{"delta": {"content": "OK"}}]}, b"\n",
+                               {"choices": [{"delta": {}, "finish_reason": "stop"}]}, b"\n",
+                               final_chunk | {"usage": usage}, b"\n", b"data: [DONE]\n", b"\n")
+                stream = self.chat("/internal/chat/stream")
+                self.assertEqual(stream.status_code, 200)
+                self.assertIn('"text":"OK"', stream.text)
+                self.assertIn('"providerResponseId":"provider-stream-id"', stream.text)
+                self.assertIn('"inputTokens":5,"outputTokens":1', stream.text)
+                self.assertIn('"finishReason":"stop"', stream.text)
+                self.assertNotIn("mock-provider-key", stream.text)
+                self.assertEqual(self.connection.call_args.args[0], host)
+                sent = self.connection.return_value.request.call_args.args
+                self.assertEqual(sent[3]["Authorization"], "Bearer mock-provider-key")
+                self.assertNotIn("mock-provider-key", sent[2])
+
+    def test_stream_with_only_interim_usage_keeps_billing_uncertain(self):
+        self.set_lines({"id": "partial-usage", "choices": [{"delta": {"content": "OK"}}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 0}}, b"\n",
+                       {"choices": [{"delta": {}, "finish_reason": "max_tokens"}]}, b"\n",
+                       b"data: [DONE]\n", b"\n")
+        response = self.chat("/internal/chat/stream")
+        self.assertIn('"status":"outcome_uncertain"', response.text)
+        self.assertIn('"providerResponseId":"partial-usage"', response.text)
+        self.assertIn('"finishReason":"length"', response.text)
+        self.assertNotIn("event: usage", response.text)
 
     def test_stream_uses_backup_when_primary_credential_is_unavailable(self):
         backup = str(uuid4())
@@ -175,8 +235,9 @@ class PrivateChatTests(unittest.TestCase):
         self.catalog.return_value.append(ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup}))
         self.set_lines({"choices": [{"delta": {"content": "Partial"}}]}, b"\n", b"")
         response = self.chat("/internal/chat/stream")
-        self.assertIn('event: error\ndata: {"safeErrorCategory":"PROVIDER_RESPONSE_ERROR","partialOutput":"Partial"}',
-                      response.text)
+        error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])
+        self.assertEqual(error["safeErrorCategory"], "PROVIDER_RESPONSE_ERROR")
+        self.assertEqual(error["partialOutput"], "Partial")
         self.connection.assert_called_once()
 
     def test_active_stream_can_be_cancelled_repeatedly_and_keeps_partial_output(self):

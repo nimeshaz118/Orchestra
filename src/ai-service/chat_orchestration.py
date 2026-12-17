@@ -4,7 +4,7 @@ from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Annotated, AsyncGenerator, Callable, Generator, Literal
+from typing import AsyncGenerator, Callable, Generator, Literal
 from uuid import UUID
 
 from fastapi import HTTPException, Response
@@ -15,17 +15,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from provider_models import (
     ProviderCall,
     ProviderCancelled,
-    ProviderChatModel,
+    ProviderChatAdapter,
+    ProviderChatResult,
     ProviderConnectionRequest,
     ProviderEndpoint,
     ProviderError,
-    chat_payload,
+    ProviderUsage,
 )
 
 CancellationReason = Literal["user_cancelled", "client_disconnected", "timeout", "administrative"]
 CompletionStatus = Literal["completed", "partial", "cancelled", "outcome_uncertain"]
 RequestState = Literal["cancellation_requested", "cancelled", "completed", "not_found"]
-TokenCount = Annotated[int, Field(strict=True, ge=0)]
 
 
 class ChatHistoryEntry(BaseModel):
@@ -98,12 +98,6 @@ class ChatCatalogModel(ProviderConnectionRequest):
     context_window_tokens: int | None = Field(alias="contextWindowTokens", gt=0)
 
 
-class ProviderUsage(BaseModel):
-    input_tokens: TokenCount = Field(serialization_alias="inputTokens")
-    output_tokens: TokenCount = Field(serialization_alias="outputTokens")
-    provider_usage_id: str | None = Field(serialization_alias="providerUsageId")
-
-
 class ChatResponse(BaseModel):
     request_id: UUID = Field(serialization_alias="requestId")
     answer: str
@@ -112,6 +106,9 @@ class ChatResponse(BaseModel):
     usage: ProviderUsage | None
     completion_status: CompletionStatus = Field(serialization_alias="completionStatus")
     safe_error_category: str | None = Field(serialization_alias="safeErrorCategory")
+    provider_response_id: str | None = Field(serialization_alias="providerResponseId")
+    provider_latency_ms: int | None = Field(serialization_alias="providerLatencyMs")
+    finish_reason: str | None = Field(serialization_alias="finishReason")
 
 
 class CancelChatRequest(BaseModel):
@@ -267,23 +264,7 @@ def select_chat(request: ChatRequest, catalog: list[ChatCatalogModel],
     raise HTTPException(422, "No permitted chat model meets the request restrictions.")
 
 
-def read_usage(raw: object, reference: object) -> ProviderUsage | None:
-    if not isinstance(raw, dict):
-        return None
-    input_tokens = raw.get("prompt_tokens")
-    output_tokens = raw.get("completion_tokens")
-    if type(input_tokens) is not int or type(output_tokens) is not int or min(input_tokens, output_tokens) < 0:
-        return None
-    usage_id = reference if isinstance(reference, str) and 0 < len(reference) <= 200 else None
-    return ProviderUsage(input_tokens=input_tokens, output_tokens=output_tokens, provider_usage_id=usage_id)
-
-
-def error_category(error: ProviderError) -> str:
-    return {422: "PROVIDER_CONFIGURATION_INVALID", 502: "PROVIDER_RESPONSE_ERROR", 503: "PROVIDER_UNAVAILABLE",
-            504: "PROVIDER_TIMEOUT"}.get(error.status_code, "PROVIDER_RESPONSE_ERROR")
-
-
-def completion_with_usage(usage: ProviderUsage | None, finish_reason: object) -> CompletionStatus:
+def completion_with_usage(usage: ProviderUsage | None, finish_reason: str | None) -> CompletionStatus:
     if usage is None:
         return "outcome_uncertain"
     return "partial" if finish_reason in ("length", "content_filter") else "completed"
@@ -292,14 +273,17 @@ def completion_with_usage(usage: ProviderUsage | None, finish_reason: object) ->
 async def complete_chat(generation: Generation, chat: SelectedChat | None, response: Response) -> ChatResponse:
     category = None
     status: CompletionStatus = "cancelled"
+    reply = None
+    latency_ms = None
     if chat is not None and not generation.cancel_reason:
-        model = ProviderChatModel(chat.endpoint, chat.model.provider_model_key, chat.max_output_tokens, generation.call)
+        adapter = ProviderChatAdapter(chat.endpoint, chat.model.provider_model_key, chat.max_output_tokens)
+        started = monotonic()
         try:
-            reply = await asyncio.wait_for(asyncio.to_thread(model.invoke, chat.messages), chat.endpoint.timeout_seconds)
+            reply = await asyncio.wait_for(asyncio.to_thread(adapter.complete, chat.messages, generation.call),
+                                           chat.endpoint.timeout_seconds)
             generation.text.append(reply.text)
-            generation.usage = read_usage(reply.response_metadata.get("provider_usage"),
-                                          reply.response_metadata.get("provider_response_id"))
-            status = completion_with_usage(generation.usage, reply.response_metadata.get("finish_reason"))
+            generation.usage = reply.usage
+            status = completion_with_usage(generation.usage, reply.finish_reason)
             category = None if generation.usage else "PROVIDER_USAGE_UNAVAILABLE"
         except ProviderCancelled:
             pass
@@ -309,36 +293,29 @@ async def complete_chat(generation: Generation, chat: SelectedChat | None, respo
             status, category = "outcome_uncertain", "PROVIDER_TIMEOUT"
         except ProviderError as error:
             response.status_code = error.status_code
-            status, category = "outcome_uncertain", error_category(error)
+            status, category = "outcome_uncertain", error.category
         except asyncio.CancelledError:
             generation.cancel("client_disconnected")
             raise
+        finally:
+            if generation.call.started:
+                latency_ms = round((monotonic() - started) * 1000)
     if generation.cancel_reason:
         response.status_code = 200
         status, category = "cancelled", None
     return ChatResponse(request_id=generation.request_id, answer="".join(generation.text),
                         selected_model_id=chat.model.model_id if chat else None,
                         selected_provider_id=chat.model.provider_id if chat else None,
-                        usage=generation.usage, completion_status=status, safe_error_category=category)
+                        usage=generation.usage, completion_status=status, safe_error_category=category,
+                        provider_response_id=reply.response_id if reply else None, provider_latency_ms=latency_ms,
+                        finish_reason=reply.finish_reason if reply else None)
 
 
 def format_event(name: str, payload: dict) -> str:
     return f"event: {name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
-def stream_choice(chunk: dict) -> tuple[str, object]:
-    choices = chunk.get("choices")
-    if choices == []:
-        return "", None
-    if not isinstance(choices, list) or not isinstance(choices[0], dict):
-        raise ProviderError(502, "The provider returned an invalid event.")
-    delta = choices[0].get("delta", {})
-    if not isinstance(delta, dict) or (delta.get("content") is not None and not isinstance(delta["content"], str)):
-        raise ProviderError(502, "The provider returned an invalid event.")
-    return delta.get("content") or "", choices[0].get("finish_reason")
-
-
-def close_reader(task: asyncio.Task, chunks: Generator[dict, None, None]) -> None:
+def close_reader(task: asyncio.Task, chunks: Generator[ProviderChatResult, None, None]) -> None:
     if not task.cancelled():
         task.exception()
     chunks.close()
@@ -353,39 +330,37 @@ async def stream_chat(registry: Generations, generation: Generation,
         if chat is not None and not generation.cancel_reason:
             chunk_model = str(chat.model.model_id)
             yield format_event("model", {"modelId": chunk_model, "providerId": str(chat.model.provider_id)})
-            payload = chat_payload(chat.model.provider_model_key, chat.messages, chat.max_output_tokens, stream=True)
-            payload["stream_options"] = {"include_usage": True}
-            chunks = chat.endpoint.stream_json("chat/completions", payload, generation.call)
-            reference = None
+            adapter = ProviderChatAdapter(chat.endpoint, chat.model.provider_model_key, chat.max_output_tokens)
+            chunks = adapter.stream(chat.messages, generation.call)
+            response_id = None
             failure = None
             finish_reason = None
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + chat.endpoint.timeout_seconds
+            started = loop.time()
+            deadline = started + chat.endpoint.timeout_seconds
             try:
                 while not generation.cancel_reason:
                     reader = asyncio.create_task(asyncio.to_thread(next, chunks, None))
                     chunk = await asyncio.wait_for(asyncio.shield(reader), deadline - loop.time())
                     if chunk is None:
                         break
-                    reference = chunk.get("id") or reference
-                    usage = read_usage(chunk.get("usage"), reference)
-                    if usage is not None:
-                        generation.usage = usage
+                    response_id = chunk.response_id
+                    if chunk.usage is not None:
+                        generation.usage = chunk.usage
                     if generation.cancel_reason:
                         break
-                    text, reason = stream_choice(chunk)
-                    if reason is not None:
-                        finish_reason = reason
-                    if text:
-                        generation.text.append(text)
-                        yield format_event("token", {"text": text})
+                    if chunk.finish_reason is not None:
+                        finish_reason = chunk.finish_reason
+                    if chunk.text:
+                        generation.text.append(chunk.text)
+                        yield format_event("token", {"text": chunk.text})
             except ProviderCancelled:
                 pass
             except TimeoutError:
                 generation.call.cancel()
                 failure = "PROVIDER_TIMEOUT"
             except ProviderError as error:
-                failure = error_category(error)
+                failure = error.category
 
             if not generation.cancel_reason:
                 if generation.usage is not None:
@@ -393,11 +368,14 @@ async def stream_chat(registry: Generations, generation: Generation,
                 if not generation.cancel_reason:
                     terminal = True
                     registry.finish(generation)
+                    metadata = {"providerResponseId": response_id, "finishReason": finish_reason,
+                                "providerLatencyMs": round((loop.time() - started) * 1000)}
                     if failure is not None:
-                        yield format_event("error", {"safeErrorCategory": failure, "partialOutput": "".join(generation.text)})
+                        yield format_event("error", {"safeErrorCategory": failure,
+                                                     "partialOutput": "".join(generation.text), **metadata})
                     else:
                         status = completion_with_usage(generation.usage, finish_reason)
-                        yield format_event("completed", {"status": status})
+                        yield format_event("completed", {"status": status, **metadata})
         if not terminal and generation.cancel_reason:
             terminal = True
             result = generation.cancellation_result("cancelled")

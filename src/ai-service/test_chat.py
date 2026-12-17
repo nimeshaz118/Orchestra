@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from email.message import Message
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
@@ -17,13 +18,11 @@ class ChatTests(unittest.TestCase):
         })
         self.environment.start()
         self.addCleanup(self.environment.stop)
-        self.connection = patch("chat.PublicHTTPSConnection")
-        self.mock_connection = self.connection.start()
-        self.addCleanup(self.connection.stop)
-        provider_connection = patch("provider_models.PublicHTTPSConnection", self.mock_connection)
-        provider_connection.start()
-        self.addCleanup(provider_connection.stop)
+        self.mock_connection = self.enterContext(patch("provider_models.PublicHTTPSConnection"))
         self.response = MagicMock(status=200)
+        self.response.__enter__.return_value = self.response
+        self.response.headers = Message()
+        self.response.headers["Content-Type"] = "text/event-stream"
         self.mock_connection.return_value.getresponse.return_value = self.response
         self.addCleanup(self.clear_registry)
 
@@ -58,8 +57,11 @@ class ChatTests(unittest.TestCase):
     def test_stream_propagates_tokens_and_usage_without_exposing_credential(self):
         self.response.readline.side_effect = [
             b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n',
+            b'\n',
             b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n',
+            b'\n',
             b'data: [DONE]\n',
+            b'\n',
         ]
         with TestClient(app) as client:
             result = client.post("/internal/v1/chat/stream", json=self.body(),
@@ -77,7 +79,9 @@ class ChatTests(unittest.TestCase):
     def test_missing_provider_usage_ends_with_error_not_completed(self):
         self.response.readline.side_effect = [
             b'data: {"choices":[{"delta":{"content":"partial"}}]}\n',
+            b'\n',
             b'data: [DONE]\n',
+            b'\n',
         ]
         with TestClient(app) as client:
             result = client.post("/internal/v1/chat/stream", json=self.body(),
@@ -87,7 +91,6 @@ class ChatTests(unittest.TestCase):
         self.assertNotIn("event: completed", result.text)
 
     def test_nonstream_requires_usage(self):
-        self.response.__enter__.return_value = self.response
         self.response.read.return_value = json.dumps({
             "choices": [{"message": {"content": "Hello"}}],
             "usage": {"prompt_tokens": 4, "completion_tokens": 2},
@@ -97,6 +100,16 @@ class ChatTests(unittest.TestCase):
                                  headers={"Authorization": "Bearer internal-test-token"})
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()["usage"], {"inputTokens": 4, "outputTokens": 2})
+
+    def test_nonstream_rejects_non_text_provider_replies(self):
+        self.response.read.return_value = json.dumps({
+            "choices": [{"message": {"content": None}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }).encode()
+        with TestClient(app) as client:
+            result = client.post("/internal/v1/chat", json=self.body(),
+                                 headers={"Authorization": "Bearer internal-test-token"})
+        self.assertEqual(result.status_code, 502)
 
     def test_cancel_route_requires_service_authentication_and_trace_id(self):
         path = f'/internal/v1/requests/{self.body()["requestId"]}/cancel'
@@ -143,7 +156,9 @@ class ChatTests(unittest.TestCase):
         request_id = self.body()["requestId"]
         chunks = iter([
             b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n',
+            b'\n',
             b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n',
+            b'\n',
         ])
 
         def read_then_cancel(_limit):
