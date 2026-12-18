@@ -50,6 +50,7 @@ class Candidate(Contract):
 
 class PlanRequest(Contract):
     schema_version: Literal["v1"]
+    intent_mode: Literal["offline", "nemotron"] = "offline"
     request_id: UUID
     correlation_id: UUID
     user_id: UUID
@@ -92,6 +93,7 @@ class PlanRequest(Contract):
 class Profile(Contract):
     task_category: Category
     required_capabilities: tuple[str, ...]
+    retryable: bool = False
     complexity: Literal["low", "high"]
     reason: str
 
@@ -152,8 +154,9 @@ class Decision(Contract):
     estimated_input_tokens: int
     max_output_tokens: int
     ranked: tuple[Ranked, ...]
+    fallback_model_ids: tuple[UUID, ...] = ()
     exclusions: tuple[Exclusion, ...]
-    error: Literal["NO_ELIGIBLE_MODEL", "STALE_POLICY"] | None
+    error: Literal["NO_ELIGIBLE_MODEL", "STALE_POLICY", "NEEDS_CLARIFICATION"] | None
 
 
 # Quality, speed and affordability percentages. Proposed defaults in docs/week1.md.
@@ -208,11 +211,19 @@ def score(request: PlanRequest, candidate: Candidate) -> Ranked:
 
 
 def plan(request: PlanRequest, now: datetime) -> Decision:
-    profile = classify(request.message, request.recent_history)
+    """The offline preview deliberately cannot make an intent API call."""
+    if request.intent_mode != "offline":
+        raise ValueError("Online requests require the intent agent.")
+    return rank(request, classify(request.message, request.recent_history), now)
+
+
+def rank(request: PlanRequest, profile: Profile, now: datetime) -> Decision:
     eligible, excluded = [], []
     error = None
     if now < request.snapshot_at - timedelta(seconds=5) or now >= request.expires_at:
         error = "STALE_POLICY"
+    elif profile.reason == "NEMOTRON_CLARIFY":
+        error = "NEEDS_CLARIFICATION"
     else:
         for candidate in sorted(request.candidates, key=lambda c: (c.priority, c.policy_id)):
             reason = exclusion(request, profile, candidate, now)

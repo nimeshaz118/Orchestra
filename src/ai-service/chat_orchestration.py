@@ -20,6 +20,7 @@ from provider_models import (
     ProviderConnectionRequest,
     ProviderEndpoint,
     ProviderError,
+    ProviderRejected,
     ProviderUsage,
 )
 
@@ -260,7 +261,8 @@ def select_chat(request: ChatRequest, catalog: list[ChatCatalogModel],
         else:
             return SelectedChat(model, endpoint, messages, output_limit)
     if invalid_provider_configuration:
-        raise HTTPException(503, "The approved provider configuration is unavailable.")
+        raise HTTPException(503, "The approved provider configuration is unavailable.",
+                            headers={"X-Orchestra-Rejection": "PROVIDER_CONFIGURATION"})
     raise HTTPException(422, "No permitted chat model meets the request restrictions.")
 
 
@@ -334,6 +336,7 @@ async def stream_chat(registry: Generations, generation: Generation,
             chunks = adapter.stream(chat.messages, generation.call)
             response_id = None
             failure = None
+            rejection = None
             finish_reason = None
             loop = asyncio.get_running_loop()
             started = loop.time()
@@ -363,6 +366,11 @@ async def stream_chat(registry: Generations, generation: Generation,
             except TimeoutError:
                 generation.call.cancel()
                 failure = "PROVIDER_TIMEOUT"
+            except ProviderRejected as error:
+                if not generation.text and generation.usage is None and response_id is None and finish_reason is None:
+                    rejection = error.rejection
+                else:
+                    failure = "PROVIDER_RESPONSE_ERROR"
             except ProviderError as error:
                 failure = error.category
 
@@ -374,7 +382,11 @@ async def stream_chat(registry: Generations, generation: Generation,
                     registry.finish(generation)
                     metadata = {"providerResponseId": response_id, "finishReason": finish_reason,
                                 "providerLatencyMs": round((loop.time() - started) * 1000)}
-                    if failure is not None:
+                    if rejection is not None:
+                        # This stream is over. Only .NET can authorize another model and hold.
+                        yield format_event("rejected", {"reason": rejection, "executionId": str(generation.request_id),
+                                                        "modelId": chunk_model, "generationStarted": False})
+                    elif failure is not None:
                         yield format_event("error", {"safeErrorCategory": failure,
                                                      "partialOutput": "".join(generation.text), **metadata})
                     else:

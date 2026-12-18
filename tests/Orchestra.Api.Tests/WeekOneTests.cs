@@ -19,7 +19,7 @@ public sealed class WeekOneFactAttribute : FactAttribute
     }
 }
 
-public sealed class WeekOneTests(ITestOutputHelper output)
+public sealed partial class WeekOneTests(ITestOutputHelper output)
 {
     private const string General = "Summarize our Python training meeting.";
     private const string Coding = "Write a Python function that sorts a list.";
@@ -85,6 +85,7 @@ public sealed class WeekOneTests(ITestOutputHelper output)
             config["AiService:ServiceToken"] = Environment.GetEnvironmentVariable("ORCHESTRA_AI_SERVICE_TOKEN");
             config["AiChat:CreditsPerUsd"] = "100";
             config["AiChat:MaxOutputTokens"] = "500";
+            config["AiService:IntentMode"] = "offline";
             var origin = new Uri(Environment.GetEnvironmentVariable("ORCHESTRA_WEEK1_URL")!);
             Assert.True(origin.IsLoopback);
             using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = origin };

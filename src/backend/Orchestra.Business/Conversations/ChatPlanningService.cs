@@ -22,7 +22,25 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
         return new ChatPlan(snapshot, decision, Validate(snapshot, decision, DateTime.UtcNow));
     }
 
-    internal async Task<PlanSnapshot> SnapshotAsync(Guid userId, Guid conversationId, string prompt, CancellationToken ct)
+    // Real submissions require the agent unless an operator explicitly selects the offline demo.
+    internal async Task<ChatPlan> ForDispatchAsync(Guid userId, Guid conversationId, string prompt, CancellationToken ct)
+    {
+        var mode = config["AiService:IntentMode"]?.ToLowerInvariant() ?? "nemotron";
+        if (mode == "offline") return await PreviewAsync(userId, conversationId, prompt, ct);
+        if (mode != "nemotron")
+            throw new ApiException(503, "INTENT_CONFIGURATION", "Invalid routing configuration.");
+        var snapshot = await SnapshotAsync(userId, conversationId, prompt, ct);
+        // Reject impossible requests before sending any text to a classifier.
+        if (!snapshot.Candidates.Any(c => c.Healthy && c.ContextLimit >= snapshot.InputBound + snapshot.MaxOutputTokens &&
+            c.Bound(snapshot.InputBound, snapshot.MaxOutputTokens, snapshot.CreditsPerUsd) <= snapshot.AvailableCredits))
+            throw new ApiException(422, "NO_ELIGIBLE_MODEL", "No permitted model fits this request.");
+        snapshot = snapshot with { IntentMode = mode };
+        var decision = await client.PlanAsync(snapshot, ct);
+        return new ChatPlan(snapshot, decision, Validate(snapshot, decision, DateTime.UtcNow));
+    }
+
+    internal async Task<PlanSnapshot> SnapshotAsync(Guid userId, Guid conversationId, string prompt,
+        CancellationToken ct, Guid? excludeRequestId = null)
     {
         var output = config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 2048;
         var rate = config.GetValue<decimal?>("AiChat:CreditsPerUsd") ?? 1000m;
@@ -47,6 +65,7 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
             ?? throw new ApiException(422, "INSUFFICIENT_CREDITS", "No credit account is available.");
         var history = await db.ConversationMessages.AsNoTracking().Where(x =>
                 x.ConversationId == conversationId && x.DeletedAt == null && x.Status == "COMPLETED" &&
+                (excludeRequestId == null || x.RequestId != excludeRequestId) &&
                 (x.Role == "USER" || x.Role == "ASSISTANT") && x.Content.Length > 0 && x.Content.Length <= 20_000)
             .OrderByDescending(x => x.SequenceId).Take(12)
             .Select(x => new ChatInputMessage(x.Role == "USER" ? "user" : "assistant", x.Content))
@@ -147,7 +166,11 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
                 true, true, healthy.Contains(model.ProviderId.ToString()), capabilities.AsReadOnly(),
                 model.ContextWindowTokens!.Value, price.PricingId, price.VersionNumber, price.EffectiveFrom,
                 price.EffectiveTo, price.InputCostPerMillionTokens, price.OutputCostPerMillionTokens,
-                model.QualityTier / 5m, metric?.AverageResponseTimeMs, metric?.MeasurementWindowEnd, model.DisplayName));
+                model.QualityTier / 5m, metric?.AverageResponseTimeMs, metric?.MeasurementWindowEnd, model.DisplayName)
+            {
+                Binding = ConversationsService.Hash(JsonSerializer.Serialize(new
+                    { model.ProviderModelKey, ProviderUpdated = row.UpdatedAt, PolicyUpdated = policy.UpdatedAt }))
+            });
         }
         var revisions = ConversationsService.Hash(JsonSerializer.Serialize(rows.Select(r =>
             new { r.policy.PolicyId, Policy = r.policy.UpdatedAt, Model = r.model.UpdatedAt, Provider = r.UpdatedAt })));
@@ -159,7 +182,7 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
         if (result.SchemaVersion != "v1" || result.RulesVersion != "routing-v1" ||
             result.RequestId != snapshot.RequestId || result.CorrelationId != snapshot.CorrelationId ||
             result.PolicyVersion != snapshot.PolicyVersion || result.EstimatedInputTokens != snapshot.InputBound ||
-            result.MaxOutputTokens != snapshot.MaxOutputTokens || result.Profile is null ||
+            result.MaxOutputTokens != snapshot.MaxOutputTokens || result.Profile is null || result.FallbackModelIds is null ||
             result.Profile.TaskCategory is not ("GENERAL_PURPOSE" or "CODING") || result.Ranked is null ||
             result.Exclusions is null || result.Profile.Complexity is not ("low" or "high"))
             throw ChatPlanClient.Invalid();
@@ -167,6 +190,13 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
         if (result.Profile.RequiredCapabilities is null || !result.Profile.RequiredCapabilities.SequenceEqual(capabilities))
             throw ChatPlanClient.Invalid();
         if (now >= snapshot.ExpiresAt || result.Error == "STALE_POLICY") throw Stale();
+        if (snapshot.IntentMode == "nemotron")
+        {
+            if (result.Error == "NEEDS_CLARIFICATION" && result.Ranked.Length == 0 &&
+                result.Profile.Reason == "NEMOTRON_CLARIFY")
+                throw new ApiException(422, "NEEDS_CLARIFICATION", "Please give more detail about the task.");
+            if (result.Profile.Reason != "NEMOTRON") throw ChatPlanClient.Invalid();
+        }
         if (result.Error == "NO_ELIGIBLE_MODEL" && result.Ranked.Length == 0)
             throw new ApiException(422, "NO_ELIGIBLE_MODEL", "No permitted model fits this request.");
         if (result.Error != null || result.Ranked.Length == 0 || snapshot.InputBound > snapshot.MaxInputTokens)
@@ -174,26 +204,49 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
         var seen = new HashSet<Guid>();
         PlanCandidate? first = null;
         var previousPriority = 0;
+        PlanChoice? previous = null;
         foreach (var choice in result.Ranked)
         {
             if (choice is null || !seen.Add(choice.ModelId) || choice.Score is < 0 or > 1 ||
                 choice.Reason is not ("BALANCED_SCORE" or "NO_SPEED_BONUS")) throw ChatPlanClient.Invalid();
-            var candidate = snapshot.Candidates.SingleOrDefault(c => c.ModelId == choice.ModelId &&
-                c.ProviderId == choice.ProviderId && c.PolicyId == choice.PolicyId &&
-                c.TaskCategory == result.Profile.TaskCategory && c.PricingId == choice.PricingId &&
-                c.PricingVersion == choice.PricingVersion);
-            if (candidate == null || candidate.Priority < previousPriority ||
-                !candidate.Enabled || !candidate.DepartmentAllowed || !candidate.Healthy ||
-                !capabilities.All(candidate.Capabilities.Contains) ||
-                candidate.EffectiveFrom > snapshot.SnapshotAt || candidate.EffectiveTo <= now ||
-                candidate.ContextLimit < snapshot.InputBound + snapshot.MaxOutputTokens ||
-                choice.EstimatedCredits > snapshot.AvailableCredits ||
-                choice.EstimatedCredits != candidate.Bound(snapshot.InputBound, snapshot.MaxOutputTokens, snapshot.CreditsPerUsd))
+            var candidate = MatchChoice(snapshot, result.Profile, choice, now);
+            if (candidate == null || candidate.Priority < previousPriority) throw ChatPlanClient.Invalid();
+            if (previous != null && previousPriority == candidate.Priority &&
+                (previous.Score < choice.Score ||
+                 previous.Score == choice.Score && (previous.EstimatedCredits > choice.EstimatedCredits ||
+                 previous.EstimatedCredits == choice.EstimatedCredits && previous.ModelId.CompareTo(choice.ModelId) > 0)))
                 throw ChatPlanClient.Invalid();
+            previous = choice;
             previousPriority = candidate.Priority;
             first ??= candidate;
         }
+        if (result.FallbackModelIds.Length > 0)
+        {
+            var allowed = result.FallbackModelIds.ToHashSet();
+            var expected = result.Ranked.Skip(1).Where(c => allowed.Contains(c.ModelId) &&
+                c.EstimatedCredits <= result.Ranked[0].EstimatedCredits * ChatCredits.MaxCostRatio);
+            if (snapshot.IntentMode != "nemotron" || !result.Profile.Retryable ||
+                !result.FallbackModelIds.SequenceEqual(expected.Select(c => c.ModelId)))
+                throw ChatPlanClient.Invalid();
+        }
         return first!;
+    }
+
+    // A backup is checked against both the signed ranking and a freshly loaded snapshot.
+    internal static PlanCandidate? MatchChoice(PlanSnapshot snapshot, PlanProfile profile, PlanChoice choice, DateTime now)
+    {
+        var candidate = snapshot.Candidates.SingleOrDefault(c => c.ModelId == choice.ModelId &&
+            c.ProviderId == choice.ProviderId && c.PolicyId == choice.PolicyId &&
+            c.TaskCategory == profile.TaskCategory && c.PricingId == choice.PricingId &&
+            c.PricingVersion == choice.PricingVersion);
+        if (candidate == null || !candidate.Enabled || !candidate.DepartmentAllowed || !candidate.Healthy ||
+            !profile.RequiredCapabilities.All(candidate.Capabilities.Contains) ||
+            candidate.EffectiveFrom > snapshot.SnapshotAt || candidate.EffectiveTo <= now ||
+            candidate.ContextLimit < snapshot.InputBound + snapshot.MaxOutputTokens ||
+            choice.EstimatedCredits > snapshot.AvailableCredits ||
+            choice.EstimatedCredits != candidate.Bound(snapshot.InputBound, snapshot.MaxOutputTokens, snapshot.CreditsPerUsd))
+            return null;
+        return candidate;
     }
 
     internal static ApiException Stale() => new(409, "STALE_POLICY", "The planning snapshot changed. Plan again.");

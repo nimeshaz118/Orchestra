@@ -1,5 +1,9 @@
 AI Service – Python Setup
 
+For actual chat submissions read [the Nemotron routing guide](../../docs/agent-routing.md).
+Enable `ORCHESTRA_NEMOTRON_ENABLED=true` and configure `NVIDIA_API_KEY` in the Python environment.
+Run `uv run --locked python agent_demo.py` here for a simulated agent with no external calls.
+
 See the [Week 1 rehearsal and private planning contract](../../docs/week1.md) for the signed dry run, ranking rules and provider checks.
 
 This folder contains the Python AI service for the Orchestra project.

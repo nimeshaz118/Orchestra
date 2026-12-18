@@ -383,22 +383,18 @@ Avatar uploads must validate maximum size, allowed extensions, actual file signa
 
 ## 10. AI chat and orchestration
 
-### Initial delivery strategy
-
-Implement one complete non-streaming request flow first. Add streaming and cancellation after authentication, ownership, credit accounting, persistence, and provider-error handling are reliable.
+See [the Nemotron agent guide](docs/agent-routing.md) for setup, code paths, a no-key demo and the failure matrix.
 
 ### Request flow
 
-1. React submits a message to ASP.NET Core with an idempotency/request key.
-2. ASP.NET Core validates the JWT, account, role, conversation ownership, department policy, service status, and available credits.
-3. ASP.NET Core creates the AI request record and reserves an approved credit allowance in one transaction.
-4. ASP.NET Core sends a private request to FastAPI with the request ID, recent history, allowed models, policy constraints, and maximum output tokens.
-5. FastAPI classifies the task using simple explainable rules first.
-6. FastAPI filters models by enabled state, eligibility, capability, context size, limits, policy, and budget.
-7. FastAPI ranks only eligible models using the configured cost, latency, and quality preferences.
-8. LangChain calls the selected NVIDIA model through a provider adapter.
-9. FastAPI returns normalized content, selected provider/model, token usage, latency, fallback status, and terminal status.
-10. ASP.NET Core stores the message/result, records usage, settles or releases the reservation, creates alerts if needed, and returns the response to React.
+1. React sends a message to ASP.NET Core with an idempotency key.
+2. ASP.NET Core checks identity, conversation access, department policy, quota and credits. It sends a signed snapshot to private FastAPI.
+3. A single LangGraph agent sends the current message and the last two permitted history entries to NVIDIA Nemotron for intent classification. Offline previews use local rules.
+4. The agent validates one structured action. Its local LangChain tool filters and ranks candidates by policy priority, quality, speed and affordability.
+5. ASP.NET Core verifies the signed ranking and commits a reservation for the first model.
+6. A Python provider adapter sends the prompt and permitted history to the approved model and streams the response.
+7. For a repeatable prompt and a confirmed pre-generation rejection, ASP.NET Core rechecks each backup before reserving a replacement. The ceiling stays at 125% of the first estimate across at most three attempts.
+8. ASP.NET Core settles verified usage and releases unused credits. It retains the hold for reconciliation when usage is uncertain.
 
 ### Internal AI request requirements
 

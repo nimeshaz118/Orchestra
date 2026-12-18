@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Orchestra.Api.Common;
 using Orchestra.Api.Data;
@@ -7,6 +8,10 @@ namespace Orchestra.Api.Modules.Conversations;
 
 public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits credits, ChatPlanningService planner)
 {
+    // Coalesce in-flight submissions on this gateway before spending a classifier call.
+    // PostgreSQL remains authoritative for reservations and replay across instances.
+    private static readonly ConcurrentDictionary<string, TaskCompletionSource> Pending = new();
+
     public async Task<PreparedChat> PrepareAsync(Guid userId, Guid conversationId,
         string? content, string? clientKey, CancellationToken ct)
     {
@@ -17,10 +22,31 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
             throw new ApiException(400, "VALIDATION_ERROR", "Supply an Idempotency-Key (up to 150 characters).");
 
         var key = ConversationsService.Hash(userId + ":" + conversationId + ":" + clientKey);
-        // Avoid a second planner call on normal retries. Recheck under the lock for simultaneous submissions.
+        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        while (true)
+        {
+            var owner = Pending.GetOrAdd(key, signal);
+            if (owner == signal) break;
+            await owner.Task.WaitAsync(ct);
+        }
+        try { return await PrepareOnceAsync(userId, conversationId, prompt, key, ct); }
+        finally
+        {
+            Pending.TryRemove(key, out _);
+            signal.SetResult();
+        }
+    }
+
+    private async Task<PreparedChat> PrepareOnceAsync(Guid userId, Guid conversationId, string prompt,
+        string key, CancellationToken ct)
+    {
         var replay = await ReplayAsync(userId, conversationId, key, prompt, ct);
         if (replay != null) return replay;
-        var plan = await planner.PreviewAsync(userId, conversationId, prompt, ct);
+        if (await db.AiRequests.AsNoTracking().AnyAsync(x => x.ConversationId == conversationId &&
+            x.Conversation.UserId == userId && x.IdempotencyKey != key && (x.Status == "QUEUED" || x.Status == "PROCESSING"), ct))
+            throw new ApiException(409, "REQUEST_IN_PROGRESS",
+                "Wait for this conversation's current request to finish.");
+        var plan = await planner.ForDispatchAsync(userId, conversationId, prompt, ct);
         var snapshot = plan.Snapshot;
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         await db.Database.ExecuteSqlInterpolatedAsync(
@@ -75,7 +101,8 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
         var candidate = new ChatModelCandidate(selected.ModelId, selected.ProviderId, selected.DisplayName,
             selected.PricingId, selected.ContextLimit);
         return new PreparedChat(request.RequestId, new ChatDispatch(userId, conversationId, request.CorrelationId,
-            snapshot.DepartmentId, prompt, snapshot.RecentHistory, [candidate], snapshot.InputBound, snapshot.MaxOutputTokens));
+            snapshot.DepartmentId, prompt, snapshot.RecentHistory, [candidate], snapshot.InputBound, snapshot.MaxOutputTokens,
+            new ChatRoute(plan, 0, 1, request.RequestId, new HashSet<Guid>())));
     }
 
     private async Task<PreparedChat?> ReplayAsync(Guid userId, Guid conversationId, string key, string prompt,

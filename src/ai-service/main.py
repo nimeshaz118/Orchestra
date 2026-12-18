@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from planning import PlanRequest, plan
+from orchestrator import agent_plan, IntentUnavailable
 
 from chat_orchestration import (
     CancelChatRequest,
@@ -105,10 +106,16 @@ async def plan_chat(request: Request, token: ServiceToken, correlation_id: Corre
         raise HTTPException(422, "Invalid plan snapshot.") from None
     if str(value.correlation_id) != correlation_id:
         raise HTTPException(422, "Invalid correlation.")
-    decision = plan(value, datetime.now(UTC))
+    if value.intent_mode == "nemotron":
+        try:
+            decision = await agent_plan(value, provider_key)
+        except (IntentUnavailable, HTTPException):
+            raise HTTPException(503, "Intent classification is unavailable.") from None
+    else:
+        decision = plan(value, datetime.now(UTC))
     data = decision.model_dump_json(by_alias=True).encode()
     return Response(data, media_type="application/json",
-                    status_code={"STALE_POLICY": 409, "NO_ELIGIBLE_MODEL": 422}.get(decision.error, 200),
+                    status_code={"STALE_POLICY": 409, "NO_ELIGIBLE_MODEL": 422, "NEEDS_CLARIFICATION": 422}.get(decision.error, 200),
                     headers={"Cache-Control": "no-store", "X-Correlation-Id": correlation_id,
                              "X-Plan-Signature": plan_signature(token, "decision", correlation_id, data)})
 

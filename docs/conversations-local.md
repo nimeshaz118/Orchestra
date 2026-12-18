@@ -24,11 +24,14 @@ before running the API. For NVIDIA and OpenRouter, use matching credential refer
 Check the registered providers through the Super Admin provider test endpoint within 24 hours of use.
 A coding model also needs a CODING policy and the coding capability. Set a context limit for every model.
 
-The [Week 1 planning contract](week1.md) uses a signed dry run before reservation. A real message
-reserves only the selected model's bound and sends that model to Python after commit. The conversion
-rate in this example is provisional. Confirmed usage is billed at the frozen rates.
+Real submissions use [Nemotron routing](agent-routing.md). Add `NVIDIA_API_KEY` and
+`ORCHESTRA_NEMOTRON_ENABLED=true` to the Python environment. The classifier uses this key even
+when a separate provider credential is selected for the answer. Configure `AiService:IntentMode` as
+`nemotron` (default). The [Week 1 preview](week1.md) uses local rules. The gateway reserves the
+chosen model's estimate before dispatch. Each authorized replacement gets a separate hold and
+frozen rates. Confirmed usage is billed once.
 
-Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/requests/{requestId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
+Cancellation is implemented for **one ASP.NET instance and one Python worker**. The request is first recorded in PostgreSQL, then .NET calls the private Python `/internal/requests/{executionId}/cancel` route. A confirmed cancellation before the provider starts releases the entire reservation. If provider usage is reported, .NET settles actual usage and releases the balance. If usage is unknown, the request needs reconciliation and keeps its reservation. A 503 from the public cancel route means the durable cancellation flag was recorded but Python could not be reached; retry the POST. Several workers require shared cancellation signaling. If a process crashes between reserving credits and completing a request, a separate recovery process must reconcile the stranded reservation before production use.
 
 `GET /api/v1/notifications` excludes rows where `dismissed_at IS NOT NULL` and returns only the signed-in user's inbox. Notification creation should continue storing optional structured `data` as JSONB; the inbox and dismissal endpoints only read or change notification visibility fields.
 

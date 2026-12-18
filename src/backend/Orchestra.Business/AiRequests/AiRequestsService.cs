@@ -85,8 +85,13 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            // The durable flag prevents another switch. Cancel the currently reserved execution.
+            var executionId = await db.RequestRoutingAttempts.AsNoTracking()
+                .Where(x => x.RequestId == requestId && x.AttemptNumber > 1)
+                .OrderByDescending(x => x.AttemptNumber).Select(x => (Guid?)x.RoutingAttemptId)
+                .FirstOrDefaultAsync(ct) ?? requestId;
             var internalResult = await SendCancellationAsync(
-                $"internal/requests/{requestId}/cancel", request.CorrelationId, token, timeout.Token);
+                $"internal/requests/{executionId}/cancel", request.CorrelationId, token, timeout.Token);
             // Existing in-flight legacy generations use a separate Python registry.
             if (internalResult.State == "not_found")
                 internalResult = await SendCancellationAsync(

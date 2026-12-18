@@ -21,7 +21,11 @@ public sealed record MessagePageDto(IReadOnlyList<MessageDto> Items, string? Nex
 public sealed record ChatInputMessage(string Role, string Content);
 public sealed record ChatModelCandidate(Guid ModelId, Guid ProviderId, string DisplayName,
     Guid PricingId, int ContextLimit);
+// Private, request-scoped continuation. Never serialized to the browser or to a provider.
+public sealed record ChatRoute(ChatPlan Original, int RankIndex, int AttemptNumber, Guid ExecutionId,
+    IReadOnlySet<Guid> BlockedProviders);
 public sealed record ChatDispatch(Guid UserId, Guid ConversationId, Guid CorrelationId,
     Guid? DepartmentId, string Prompt, IReadOnlyList<ChatInputMessage> History,
-    IReadOnlyList<ChatModelCandidate> Candidates, int MaxInputTokens, int MaxOutputTokens);
+    IReadOnlyList<ChatModelCandidate> Candidates, int MaxInputTokens, int MaxOutputTokens,
+    [property: JsonIgnore] ChatRoute? Route = null);
 public sealed record PreparedChat(Guid RequestId, ChatDispatch? Dispatch, MessageModelDto? ReplayedModel = null);

@@ -37,6 +37,14 @@ class ProviderError(Exception):
                 504: "PROVIDER_TIMEOUT"}.get(self.status_code, "PROVIDER_RESPONSE_ERROR")
 
 
+class ProviderRejected(ProviderError):
+    """Definitive rejection at connection setup or before a successful response."""
+
+    def __init__(self, category: str, status_code: int):
+        super().__init__(status_code, "The provider rejected the call before generation.")
+        self.rejection = category
+
+
 class ProviderCancelled(Exception):
     pass
 
@@ -88,6 +96,13 @@ class PublicHTTPSConnection(HTTPSConnection):
                 transport.shutdown(socket.SHUT_RDWR)
 
     def connect(self) -> None:
+        try:
+            self._connect_before_send()
+        except OSError:
+            # No HTTP request bytes can have been sent until connect() returns.
+            raise ProviderRejected("CONNECT_FAILED", 503) from None
+
+    def _connect_before_send(self) -> None:
         if self._interrupted.is_set():
             raise ProviderCancelled
         deadline = monotonic() + self.timeout
@@ -151,9 +166,15 @@ class ProviderEndpoint:
 
     @staticmethod
     def _check_status(response: HTTPResponse) -> None:
+        if response.status == 429:
+            raise ProviderRejected("RATE_LIMIT", 503)
+        if response.status == 401:
+            raise ProviderRejected("AUTH_REJECTED", 502)
+        if response.status == 404:
+            raise ProviderRejected("MODEL_UNAVAILABLE", 502)
         if response.status in (408, 504):
             raise ProviderError(504, "The provider timed out.")
-        if response.status == 429 or response.status >= 500:
+        if response.status >= 500:
             raise ProviderError(503, "The provider is unavailable.")
         if response.status != 200:
             raise ProviderError(502, "The provider rejected the request.")
@@ -302,8 +323,10 @@ class ProviderChatAdapter:
         return None
 
     def complete(self, messages: list[BaseMessage], call: ProviderCall | None = None, *,
-                 require_string_content: bool = False) -> ProviderChatResult:
+                 require_string_content: bool = False, reasoning_budget: int | None = None) -> ProviderChatResult:
         payload = self.payload(messages, stream=False)
+        if reasoning_budget is not None:
+            payload.update(reasoning_budget=reasoning_budget, temperature=0.1)
         data = self.endpoint.request_json("chat/completions", payload, call=call)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

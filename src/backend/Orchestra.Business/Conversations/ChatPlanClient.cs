@@ -15,6 +15,8 @@ public sealed record PlanCandidate(Guid ModelId, Guid ProviderId, Guid PolicyId,
     decimal InputUsdPerMillion, decimal OutputUsdPerMillion, decimal Quality, decimal? LatencyMs,
     DateTime? MeasuredAt, [property: JsonIgnore] string DisplayName)
 {
+    [JsonIgnore] public string? Binding { get; init; }
+
     public decimal Bound(int input, int output, decimal rate) =>
         ChatCredits.Credits((input * InputUsdPerMillion + output * OutputUsdPerMillion) / 1_000_000m, rate);
 }
@@ -25,18 +27,24 @@ public sealed record PlanSnapshot(string SchemaVersion, Guid RequestId, Guid Cor
     int MaxOutputTokens, decimal AvailableCredits, decimal CreditsPerUsd, IReadOnlyList<PlanCandidate> Candidates,
     [property: JsonIgnore] Guid AccountId)
 {
+    public string IntentMode { get; init; } = "offline";
+
     [JsonIgnore]
     public int InputBound => Encoding.UTF8.GetByteCount(Message) + 24 +
         RecentHistory.Sum(turn => Encoding.UTF8.GetByteCount(turn.Content) + 8);
 }
 
-public sealed record PlanProfile(string TaskCategory, string[] RequiredCapabilities, string Complexity, string Reason);
+public sealed record PlanProfile(string TaskCategory, string[] RequiredCapabilities, string Complexity, string Reason,
+    bool Retryable = false);
 public sealed record PlanChoice(Guid ModelId, Guid ProviderId, Guid PolicyId, Guid PricingId, int PricingVersion,
     decimal EstimatedCredits, decimal Score, string Reason);
 public sealed record PlanExclusion(Guid ModelId, Guid PolicyId, string Reason);
 public sealed record PlanDecision(string SchemaVersion, string RulesVersion, Guid RequestId, Guid CorrelationId,
     string PolicyVersion, PlanProfile Profile, int EstimatedInputTokens, int MaxOutputTokens,
-    PlanChoice[] Ranked, PlanExclusion[] Exclusions, string? Error);
+    PlanChoice[] Ranked, PlanExclusion[] Exclusions, string? Error)
+{
+    public Guid[] FallbackModelIds { get; init; } = [];
+}
 
 public interface IChatPlanClient
 {
@@ -64,7 +72,7 @@ public sealed class ChatPlanClient(HttpClient client, IConfiguration config) : I
         var token = config["AiService:ServiceToken"];
         if (string.IsNullOrWhiteSpace(token)) throw Unavailable();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        deadline.CancelAfter(TimeSpan.FromSeconds(snapshot.IntentMode == "nemotron" ? 25 : 5));
         var raw = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonSerializerOptions.Web);
         using var request = new HttpRequestMessage(HttpMethod.Post, "internal/v1/plan");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -86,7 +94,7 @@ public sealed class ChatPlanClient(HttpClient client, IConfiguration config) : I
                 throw Invalid();
             var decision = JsonSerializer.Deserialize<PlanDecision>(data, DecisionJson) ?? throw Invalid();
             if ((reply.StatusCode, decision.Error) is not ((HttpStatusCode.OK, null) or
-                    (HttpStatusCode.Conflict, "STALE_POLICY") or (HttpStatusCode.UnprocessableEntity, "NO_ELIGIBLE_MODEL")))
+                    (HttpStatusCode.Conflict, "STALE_POLICY") or (HttpStatusCode.UnprocessableEntity, "NO_ELIGIBLE_MODEL" or "NEEDS_CLARIFICATION")))
                 throw Invalid();
             return decision;
         }

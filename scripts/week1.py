@@ -47,11 +47,13 @@ def private_service():
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{port}/"
     token = secrets.token_hex(32)
-    env = os.environ | {"ORCHESTRA_AI_SERVICE_TOKEN": token, "ORCHESTRA_API_BASE_URL": ""}
-    process = subprocess.Popen([str(PYTHON), "-m", "uvicorn", "main:app", "--host", "127.0.0.1",
+    env = os.environ | {"ORCHESTRA_AI_SERVICE_TOKEN": token, "ORCHESTRA_API_BASE_URL": "",
+                        "ORCHESTRA_AGENT_TEST_FIXTURE": "1", "LANGSMITH_TRACING": "false",
+                        "LANGCHAIN_TRACING_V2": "false"}
+    process = subprocess.Popen([str(PYTHON), "-m", "uvicorn", "agent_fixture:app", "--app-dir", str(ROOT / "scripts"), "--host", "127.0.0.1",
                                 "--port", str(port), "--log-level", "warning"], cwd=AI, env=env)
     try:
-        for _ in range(100):
+        for _ in range(200):
             if process.poll() is not None:
                 raise SystemExit("FastAPI exited during startup.")
             try:
@@ -75,6 +77,7 @@ def main():
     subprocess.run(["uv", "sync", "--locked"], cwd=AI, check=True)
     subprocess.run([str(PYTHON), "week1_demo.py"], cwd=AI, check=True)
     subprocess.run([str(PYTHON), "week1_demo.py", "--health"], cwd=AI, check=True)
+    subprocess.run([str(PYTHON), "agent_demo.py"], cwd=AI, check=True)
     subprocess.run([str(PYTHON), "-m", "unittest", "discover", "-v"], cwd=AI, check=True)
     if args.python_only:
         return

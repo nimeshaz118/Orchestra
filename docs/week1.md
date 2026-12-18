@@ -1,5 +1,8 @@
 # Sprint 5 Week 1 planning and Friday rehearsal
 
+For live submissions see [the Nemotron agent guide](agent-routing.md). This page covers the offline
+preview. The rehearsal now also runs a simulated agent and safe fallback tests.
+
 On Friday 18 December 2026, demonstrate the same catalog under two tasks and then a denial.
 A preview cannot spend credits. The separate settlement tests change disposable fixture balances.
 
@@ -44,8 +47,8 @@ deserialization. A plan is internal. Do not call the public messages endpoint fo
    X-Correlation-Id and X-Plan-Signature. Sign the exact UTF-8 bytes with HMAC-SHA256 using the
    service token and prefix `orchestra.plan.v1/request/{correlationId}\n`. Encode the MAC in
    lowercase hexadecimal. The response uses the direction `decision`. Use private TLS in deployment.
-   The client has a five-second deadline. The snapshot lifetime is 60 seconds.
-3. The Python route validates the signature, IDs and contract. It runs classify, exclusion and score
+   The preview has a five-second deadline. Live agent planning has 25 seconds. The snapshot lifetime is 60 seconds.
+3. The Python route validates the signature, IDs and contract. The offline preview runs classify, exclusion and score
    locally. No catalog lookup, probe, generation, database write or RAG operation occurs. The first
    item of ranked is the recommendation. The rest are alternatives, without spending authority.
    A stale snapshot returns HTTP 409 STALE_POLICY. An empty eligible set returns HTTP 422
@@ -54,8 +57,9 @@ deserialization. A plan is internal. Do not call the public messages endpoint fo
    the snapshot, recomputes costs, and checks expiry, limits and pricing. For a real message,
    ChatPreparationService rechecks the snapshot and idempotency key under short database locks.
    It commits one selected attempt and one reservation before returning the single dispatch candidate.
-   Existing private stream routes remain service-token protected. A signed single-use execution grant
-   and live end-to-end fallback remain Week 2 work. No automatic switch is authorized here.
+   Existing private stream routes remain service-token protected. Live Nemotron plans can include
+   eligible backups. Only the gateway can release a rejected hold and authorize another attempt.
+   The offline preview never requests a switch.
 
 For the full request and response examples, run this inside `src/ai-service` after syncing dependencies.
 

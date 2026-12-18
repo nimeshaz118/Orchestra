@@ -1028,9 +1028,10 @@ public sealed class PostgresAuthFlowTests
         configuration["AiService:BaseUrl"] = "http://ai-service.example.test/";
         configuration["AiService:ServiceToken"] = "test-service-token";
         configuration["AiChat:MaxOutputTokens"] = "64";
+        configuration["AiService:IntentMode"] = "offline";
         var credits = new ChatCredits(db);
-        var preparation = new ChatPreparationService(db, credits,
-            new ChatPlanningService(db, new TestPlanner(backup), configuration));
+        var planner = new ChatPlanningService(db, new TestPlanner(backup), configuration);
+        var preparation = new ChatPreparationService(db, credits, planner);
         var prepared = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
         var saved = await db.AiRequests.AsNoTracking().SingleAsync();
         Assert.Equal(backup, saved.SelectedModelId);
@@ -1053,7 +1054,7 @@ public sealed class PostgresAuthFlowTests
             """);
         using var client = new HttpClient(handler) { BaseAddress = new Uri(configuration["AiService:BaseUrl"]!) };
         var execution = new ChatExecutionService(credits, new ChatRequestStateService(db), client,
-            configuration, NullLogger<ChatExecutionService>.Instance);
+            configuration, NullLogger<ChatExecutionService>.Instance, planner);
         var events = new List<(string Name, JsonElement Data)>();
         Task Capture(string name, object data, CancellationToken _)
         {

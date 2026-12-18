@@ -6,7 +6,7 @@ using Orchestra.Api.Models.Entities;
 
 namespace Orchestra.Api.Modules.Conversations;
 
-public sealed class ChatCredits(OrchestraDbContext db)
+public sealed partial class ChatCredits(OrchestraDbContext db)
 {
     public static decimal Cost(int input, int output, ModelPricing price) =>
         (input * price.InputCostPerMillionTokens +
@@ -30,24 +30,27 @@ public sealed class ChatCredits(OrchestraDbContext db)
     }
 
     private void AddLedger(CreditAccount account, AiRequest request, Guid userId,
-        string type, decimal amount, decimal availableDelta, decimal reservedDelta)
+        string type, decimal amount, decimal availableDelta, decimal reservedDelta,
+        RequestRoutingAttempt? attempt = null)
     {
         if (amount <= 0) return; // credit_ledger_entry.amount has CHECK (amount > 0).
+        var reservation = attempt is { AttemptNumber: > 1 } ? attempt.RoutingAttemptId : request.RequestId;
         db.CreditLedgerEntries.Add(new CreditLedgerEntry
         {
             LedgerEntryId = Guid.NewGuid(), CreditAccountId = account.CreditAccountId,
-            RequestId = request.RequestId, ReservationId = request.RequestId,
+            RequestId = request.RequestId, ReservationId = reservation,
             EntryType = type, Amount = amount, AvailableDelta = availableDelta,
             ReservedDelta = reservedDelta,
             AvailableBalanceAfter = account.AvailableCredits,
             ReservedBalanceAfter = account.ReservedCredits,
-            IdempotencyKey = request.RequestId + ":" + type.ToLowerInvariant(),
+            IdempotencyKey = reservation + ":" + type.ToLowerInvariant(),
             CorrelationId = request.CorrelationId, PerformedByUserId = userId,
             CreatedAt = DateTime.UtcNow
         });
     }
 
-    public void Reserve(CreditAccount account, AiRequest request, decimal amount, Guid userId)
+    public void Reserve(CreditAccount account, AiRequest request, decimal amount, Guid userId,
+        RequestRoutingAttempt? attempt = null)
     {
         if (amount < 0) throw new ArgumentOutOfRangeException(nameof(amount));
         if (account.AvailableCredits < amount)
@@ -55,7 +58,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         account.AvailableCredits -= amount;
         account.ReservedCredits += amount;
         account.Version++;
-        AddLedger(account, request, userId, "RESERVE", amount, -amount, amount);
+        AddLedger(account, request, userId, "RESERVE", amount, -amount, amount, attempt);
         Audit(request, "CHAT_RESERVED", amount, 0);
     }
 
@@ -107,6 +110,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         if (request.Status == "PROCESSING" && !confirmedNoProvider)
             return (0, false);
 
+        var attempt = await AttemptAsync(requestId, ct);
         var released = request.ChatReservedCredits;
         if (released > 0)
         {
@@ -120,7 +124,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
             var owner = await db.Conversations.AsNoTracking()
                 .Where(x => x.ConversationId == request.ConversationId)
                 .Select(x => x.UserId).SingleAsync(ct);
-            AddLedger(account, request, owner, "RELEASE", released, released, -released);
+            AddLedger(account, request, owner, "RELEASE", released, released, -released, attempt);
         }
         var now = DateTime.UtcNow;
         var cancelled = failureCode is null || request.CancellationRequestedAt is not null;
@@ -130,7 +134,7 @@ public sealed class ChatCredits(OrchestraDbContext db)
         request.FailureCode = cancelled ? null : failureCode;
         request.CompletedAt = now;
         request.UpdatedAt = now;
-        CompleteAttempt(await AttemptAsync(requestId, ct), "FAILED", failureCode ?? "CANCELLED_BEFORE_PROVIDER");
+        CompleteAttempt(attempt, "FAILED", failureCode ?? "CANCELLED_BEFORE_PROVIDER");
         Audit(request, "CHAT_RELEASED", 0, released);
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -175,14 +179,14 @@ public sealed class ChatCredits(OrchestraDbContext db)
         if (charged > 0)
         {
             account.ReservedCredits -= charged;
-            AddLedger(account, request, userId, "CONSUME", charged, 0, -charged);
+            AddLedger(account, request, userId, "CONSUME", charged, 0, -charged, attempt);
         }
         var refund = reserved - charged;
         if (refund > 0)
         {
             account.ReservedCredits -= refund;
             account.AvailableCredits += refund;
-            AddLedger(account, request, userId, "RELEASE", refund, refund, -refund);
+            AddLedger(account, request, userId, "RELEASE", refund, refund, -refund, attempt);
         }
         account.Version++;
         var cancelled = providerCancelled || request.CancellationRequestedAt is not null;
