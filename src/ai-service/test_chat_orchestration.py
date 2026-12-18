@@ -173,9 +173,11 @@ class PrivateChatTests(unittest.TestCase):
         backup = str(uuid4())
         self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
         self.catalog.return_value.append(ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup}))
-        self.set_lines({"choices": [{"delta": {"content": "Partial"}}]}, b"\n", b"")
+        self.set_lines({"id": "provider-request-1",
+                        "choices": [{"delta": {"content": "Partial"}}]}, b"\n", b"")
         response = self.chat("/internal/chat/stream")
-        self.assertIn('event: error\ndata: {"safeErrorCategory":"PROVIDER_RESPONSE_ERROR","partialOutput":"Partial"}',
+        self.assertIn('event: error\ndata: {"safeErrorCategory":"PROVIDER_RESPONSE_ERROR",'
+                      '"partialOutput":"Partial","providerRequestId":"provider-request-1"}',
                       response.text)
         self.connection.assert_called_once()
 

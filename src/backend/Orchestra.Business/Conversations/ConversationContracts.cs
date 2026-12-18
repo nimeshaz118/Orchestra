@@ -17,8 +17,14 @@ public sealed record MessageDto(Guid MessageId, string Role, string Content, str
 public sealed record MessagePageDto(IReadOnlyList<MessageDto> Items, string? NextCursor);
 public sealed record ChatInputMessage(string Role, string Content);
 public sealed record ChatModelCandidate(Guid ModelId, Guid ProviderId, string DisplayName,
-    Guid PricingId, int ContextLimit);
+    Guid PricingId, decimal InputCostPerMillionTokens, decimal OutputCostPerMillionTokens,
+    Guid RoutingPolicyId, string RoutingReason, int ContextLimit);
 public sealed record ChatDispatch(Guid UserId, Guid ConversationId, Guid CorrelationId,
     Guid? DepartmentId, string Prompt, IReadOnlyList<ChatInputMessage> History,
     IReadOnlyList<ChatModelCandidate> Candidates, int MaxInputTokens, int MaxOutputTokens);
 public sealed record PreparedChat(Guid RequestId, ChatDispatch? Dispatch, MessageModelDto? ReplayedModel = null);
+public sealed record ReconcileChatUsageRequest(bool ConfirmedNoCharge,
+    int? InputTokens, int? OutputTokens, string? ProviderRequestId, string? Note);
+public sealed record ChatUsageReconciliationResult(Guid RequestId, Guid RoutingAttemptId,
+    decimal CreditsCharged, decimal CreditsReleased, decimal AvailableCredits,
+    decimal ReservedCredits, DateTime ReconciledAt);

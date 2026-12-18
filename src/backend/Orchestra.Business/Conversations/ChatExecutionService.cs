@@ -16,6 +16,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
     {
         var answer = new StringBuilder();
         int? input = null, output = null;
+        string? providerRequestId = null;
         var dispatch = chat.Dispatch;
         try
         {
@@ -94,6 +95,9 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
                 using var json = JsonDocument.Parse(line[6..]);
                 var data = json.RootElement;
+                if (data.TryGetProperty("providerRequestId", out var requestIdValue) &&
+                    requestIdValue.ValueKind == JsonValueKind.String)
+                    providerRequestId = requestIdValue.GetString();
                 switch (eventName)
                 {
                     case "model":
@@ -118,6 +122,10 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                     case "usage":
                         input = data.GetProperty("inputTokens").GetInt32();
                         output = data.GetProperty("outputTokens").GetInt32();
+                        providerRequestId = data.TryGetProperty("providerUsageId", out var usageId) &&
+                                           usageId.ValueKind == JsonValueKind.String
+                            ? usageId.GetString()
+                            : providerRequestId;
                         break;
                     case "completed":
                         terminal = true;
@@ -132,6 +140,10 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                         {
                             input = reported.GetProperty("inputTokens").GetInt32();
                             output = reported.GetProperty("outputTokens").GetInt32();
+                            providerRequestId = reported.TryGetProperty("providerUsageId", out var cancelledUsageId) &&
+                                                cancelledUsageId.ValueKind == JsonValueKind.String
+                                ? cancelledUsageId.GetString()
+                                : providerRequestId;
                         }
                         break;
                     case "error":
@@ -151,7 +163,8 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             if (!terminal || selected is null || input is null || output is null || input < 0 || output < 0)
                 throw new InvalidOperationException("Provider usage is unknown.");
             var settled = await credits.SettleAsync(chat.RequestId, input.Value,
-                output.Value, answer.ToString(), cancelledByProvider, providerFailed, CancellationToken.None);
+                output.Value, providerRequestId, answer.ToString(), cancelledByProvider,
+                providerFailed, CancellationToken.None);
             if (settled.EmptyResponse)
             {
                 logger.LogWarning("Model returned no answer for chat request {RequestId}", chat.RequestId);
@@ -198,7 +211,8 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             try
             {
                 saved = await credits.MarkForReconciliationAsync(
-                    chat.RequestId, answer.ToString(), CancellationToken.None);
+                    chat.RequestId, answer.ToString(), input, output, providerRequestId,
+                    CancellationToken.None);
             }
             catch (Exception reconciliationError)
             {

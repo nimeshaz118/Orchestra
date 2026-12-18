@@ -990,13 +990,6 @@ public sealed class PostgresAuthFlowTests
         await using (var database = new NpgsqlConnection(connection))
         {
             await database.OpenAsync();
-            var migrations = Path.GetDirectoryName(FindSchemaFile())!;
-            foreach (var file in new[] { "011_conversation_chat.sql", "011_credit_request_user_accounts_and_review.sql",
-                "012_notification_dismissal_and_ai_cancellation.sql" })
-            {
-                await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(migrations, file)), database);
-                await apply.ExecuteNonQueryAsync();
-            }
             await using var seed = new NpgsqlCommand("""
                 INSERT INTO ai_orchestration.department (department_id, department_name) VALUES (@departmentId, 'Chat test');
                 INSERT INTO ai_orchestration.app_user
@@ -1012,6 +1005,9 @@ public sealed class PostgresAuthFlowTests
                     (policy_name, model_id, task_category, scope_type, priority, created_by)
                 VALUES ('Primary', @primary, 'GENERAL_PURPOSE', 'GLOBAL', 1, @userId),
                        ('Backup', @backup, 'GENERAL_PURPOSE', 'GLOBAL', 2, @userId);
+                INSERT INTO ai_orchestration.model_selection_policy
+                    (policy_name, maximum_cost_per_request)
+                VALUES ('Chat request cap', 0.05);
                 INSERT INTO ai_orchestration.model_pricing
                     (pricing_id, model_id, version_number, input_cost_per_million_tokens, output_cost_per_million_tokens, effective_from)
                 VALUES (gen_random_uuid(), @primary, 1, 10, 20, now()), (@backupPriceId, @backup, 1, 3, 5, now());
@@ -1036,10 +1032,36 @@ public sealed class PostgresAuthFlowTests
         configuration["AiChat:MaxOutputTokens"] = "64";
         var credits = new ChatCredits(db);
         var preparation = new ChatPreparationService(db, credits, configuration);
+        var openingAccount = await db.CreditAccounts.AsNoTracking()
+            .SingleAsync(x => x.DepartmentId == departmentId);
+        Assert.Equal(100m, openingAccount.AvailableCredits);
+        Assert.Equal(0m, openingAccount.ReservedCredits);
         var prepared = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
         var saved = await db.AiRequests.AsNoTracking().SingleAsync();
         Assert.Null(saved.SelectedModelId);
-        Assert.Equal(40.32m, saved.ChatReservedCredits);
+        Assert.Equal("GENERAL_PURPOSE", saved.TaskCategory);
+        Assert.NotNull(saved.ChatSelectionPolicyId);
+        Assert.Equal(0.05m, saved.ChatBudgetCapUsd);
+        Assert.Equal(4.032m, saved.ChatReservedCredits);
+        var duplicate = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
+        Assert.Null(duplicate.Dispatch);
+        Assert.Equal(1, await db.AiRequests.CountAsync());
+        Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x => x.EntryType == "RESERVE"));
+        var supersedingPriceTime = DateTime.UtcNow;
+        await db.ModelPricings.Where(x => x.PricingId == backupPriceId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.EffectiveTo, supersedingPriceTime));
+        db.ModelPricings.Add(new Orchestra.Api.Models.Entities.ModelPricing
+        {
+            PricingId = Guid.NewGuid(),
+            ModelId = backup,
+            VersionNumber = 2,
+            CurrencyCode = "USD",
+            InputCostPerMillionTokens = 300m,
+            OutputCostPerMillionTokens = 500m,
+            EffectiveFrom = supersedingPriceTime,
+            CreatedAt = supersedingPriceTime
+        });
+        await db.SaveChangesAsync();
 
         using var handler = new ChatSelectionHandler(
             $$"""
@@ -1050,7 +1072,7 @@ public sealed class PostgresAuthFlowTests
             data: {"text":"Answer"}
 
             event: usage
-            data: {"inputTokens":20,"outputTokens":10}
+            data: {"inputTokens":20,"outputTokens":10,"providerUsageId":"provider-response-1"}
 
             event: completed
             data: {"status":"completed"}
@@ -1080,10 +1102,32 @@ public sealed class PostgresAuthFlowTests
         Assert.Equal("COMPLETED", saved.Status);
         var usage = await db.UsageRecords.AsNoTracking().SingleAsync();
         Assert.Equal(backupPriceId, usage.PricingId);
-        Assert.Equal(0.11m, usage.CreditsConsumed);
+        Assert.Equal(0.011m, usage.CreditsConsumed);
+        var attempt = await db.RequestRoutingAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal(1, attempt.AttemptNumber);
+        Assert.Equal(backup, attempt.ModelId);
+        Assert.Equal(backupPriceId, attempt.PricingId);
+        Assert.Equal(3m, attempt.InputCostPerMillionTokens);
+        Assert.Equal(5m, attempt.OutputCostPerMillionTokens);
+        Assert.NotNull(attempt.RoutingPolicyId);
+        Assert.Equal("GLOBAL_POLICY", attempt.RoutingReason);
+        Assert.Equal("provider-response-1", attempt.ProviderRequestId);
+        Assert.Equal("SUCCEEDED", attempt.Status);
+        Assert.Equal(20, attempt.InputTokens);
+        Assert.Equal(10, attempt.OutputTokens);
+        Assert.Equal(0.00011m, attempt.MonetaryCost);
+        Assert.Equal(0.011m, attempt.CreditsConsumed);
+        var reservationEntry = await db.CreditLedgerEntries.AsNoTracking()
+            .SingleAsync(x => x.RequestId == prepared.RequestId && x.EntryType == "RESERVE");
+        Assert.Null(reservationEntry.RoutingAttemptId);
         var account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
-        Assert.Equal(99.89m, account.AvailableCredits);
+        Assert.Equal(99.989m, account.AvailableCredits);
         Assert.Equal(0m, account.ReservedCredits);
+        var settlementEntries = await db.CreditLedgerEntries.AsNoTracking()
+            .Where(x => x.RoutingAttemptId == attempt.RoutingAttemptId)
+            .ToListAsync();
+        Assert.Equal(new[] { "CONSUME", "RELEASE" },
+            settlementEntries.Select(x => x.EntryType).OrderBy(x => x));
 
         var replay = await preparation.PrepareAsync(userId, conversationId, "Hello", "first", default);
         events.Clear();
@@ -1092,7 +1136,10 @@ public sealed class PostgresAuthFlowTests
         Assert.Single(handler.Requests);
         Assert.Equal(1, await db.UsageRecords.CountAsync());
 
-        handler.Stream = """
+        handler.Stream = $$"""
+            event: model
+            data: {"modelId":"{{backup}}","providerId":"{{providerId}}"}
+
             event: cancelled
             data: {"usage":null,"providerStarted":false}
             """;
@@ -1102,11 +1149,396 @@ public sealed class PostgresAuthFlowTests
         Assert.Equal(new[] { "request", "cancelled" }, events.Select(x => x.Name));
         Assert.Equal("CANCELLED", (await db.AiRequests.AsNoTracking()
             .SingleAsync(x => x.RequestId == cancelled.RequestId)).Status);
+        var cancelledAttempt = await db.RequestRoutingAttempts.AsNoTracking()
+            .SingleAsync(x => x.RequestId == cancelled.RequestId);
+        Assert.Equal("NOT_STARTED", cancelledAttempt.Status);
+        Assert.Single(await db.CreditLedgerEntries.AsNoTracking().Where(x =>
+            x.RequestId == cancelled.RequestId && x.EntryType == "RELEASE" &&
+            x.RoutingAttemptId == cancelledAttempt.RoutingAttemptId).ToListAsync());
         account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
-        Assert.Equal(99.89m, account.AvailableCredits);
+        Assert.Equal(99.989m, account.AvailableCredits);
         Assert.Equal(0m, account.ReservedCredits);
         Assert.Equal(1, await db.UsageRecords.CountAsync());
+
+        var sameKeyConversation = Guid.NewGuid();
+        await using (var seedSameKeyConversation = new NpgsqlCommand("""
+            INSERT INTO ai_orchestration.conversation (conversation_id, user_id, department_id)
+            VALUES (@conversationId, @userId, @departmentId)
+            """, (NpgsqlConnection)db.Database.GetDbConnection()))
+        {
+            seedSameKeyConversation.Parameters.AddWithValue("conversationId", sameKeyConversation);
+            seedSameKeyConversation.Parameters.AddWithValue("userId", userId);
+            seedSameKeyConversation.Parameters.AddWithValue("departmentId", departmentId);
+            await seedSameKeyConversation.ExecuteNonQueryAsync();
+        }
+        async Task<PreparedChat> PrepareSameKeyConcurrently()
+        {
+            await using var concurrentDb = new OrchestraDbContext(options);
+            var concurrentPreparation = new ChatPreparationService(
+                concurrentDb, new ChatCredits(concurrentDb), configuration);
+            return await concurrentPreparation.PrepareAsync(
+                userId, sameKeyConversation, "Same key", "same-key-race", default);
+        }
+        var sameKeyResults = await Task.WhenAll(
+            PrepareSameKeyConcurrently(), PrepareSameKeyConcurrently());
+        Assert.Equal(sameKeyResults[0].RequestId, sameKeyResults[1].RequestId);
+        Assert.Single(sameKeyResults, result => result.Dispatch is not null);
+        Assert.Single(sameKeyResults, result => result.Dispatch is null);
+        Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+            x.RequestId == sameKeyResults[0].RequestId && x.EntryType == "RESERVE"));
+        Assert.Equal(4.032m, await credits.CancelBeforeProviderAsync(
+            sameKeyResults[0].RequestId, confirmedNoProvider: true, default));
+        account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
+        Assert.Equal(99.989m, account.AvailableCredits);
+        Assert.Equal(0m, account.ReservedCredits);
+
+        var concurrentConversations = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        await using (var seedConversations = new NpgsqlCommand("""
+            INSERT INTO ai_orchestration.conversation (conversation_id, user_id, department_id)
+            VALUES (@conversationOne, @userId, @departmentId), (@conversationTwo, @userId, @departmentId)
+            """, (NpgsqlConnection)db.Database.GetDbConnection()))
+        {
+            seedConversations.Parameters.AddWithValue("conversationOne", concurrentConversations[0]);
+            seedConversations.Parameters.AddWithValue("conversationTwo", concurrentConversations[1]);
+            seedConversations.Parameters.AddWithValue("userId", userId);
+            seedConversations.Parameters.AddWithValue("departmentId", departmentId);
+            await seedConversations.ExecuteNonQueryAsync();
+        }
+        await db.CreditAccounts.Where(x => x.DepartmentId == departmentId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.AvailableCredits, 4.032m));
+        async Task<string?> TryPrepareConcurrently(Guid concurrentConversation, string key)
+        {
+            await using var concurrentDb = new OrchestraDbContext(options);
+            var concurrentPreparation = new ChatPreparationService(
+                concurrentDb, new ChatCredits(concurrentDb), configuration);
+            try
+            {
+                await concurrentPreparation.PrepareAsync(
+                    userId, concurrentConversation, "Concurrent", key, default);
+                return null;
+            }
+            catch (ApiException error)
+            {
+                return error.Code;
+            }
+        }
+        var concurrentResults = await Task.WhenAll(
+            TryPrepareConcurrently(concurrentConversations[0], "concurrent-one"),
+            TryPrepareConcurrently(concurrentConversations[1], "concurrent-two"));
+        Assert.Single(concurrentResults, result => result is null);
+        Assert.Single(concurrentResults, result => result == "INSUFFICIENT_CREDITS");
+
+        account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
+        var preflightAvailable = account.AvailableCredits;
+        var preflightReserved = account.ReservedCredits;
+        var preflightVersion = account.Version;
+        var preflightRequestCount = await db.AiRequests.CountAsync();
+        var preflightMessageCount = await db.ConversationMessages.CountAsync();
+        var preflightLedgerCount = await db.CreditLedgerEntries.CountAsync();
+        await db.ModelSelectionPolicies.ExecuteUpdateAsync(setters =>
+            setters.SetProperty(x => x.MaximumCostPerRequest, 0.001m));
+        var budgetError = await Assert.ThrowsAsync<ApiException>(() =>
+            preparation.PrepareAsync(userId, conversationId, "Over budget", "budget", default));
+        Assert.Equal("REQUEST_BUDGET_EXCEEDED", budgetError.Code);
+        account = await db.CreditAccounts.AsNoTracking().SingleAsync(x => x.DepartmentId == departmentId);
+        Assert.Equal(preflightAvailable, account.AvailableCredits);
+        Assert.Equal(preflightReserved, account.ReservedCredits);
+        Assert.Equal(preflightVersion, account.Version);
+        Assert.Equal(preflightRequestCount, await db.AiRequests.CountAsync());
+        Assert.Equal(preflightMessageCount, await db.ConversationMessages.CountAsync());
+        Assert.Equal(preflightLedgerCount, await db.CreditLedgerEntries.CountAsync());
     });
+
+    [PostgresFact]
+    [Trait("Category", "PostgreSQL")]
+    public Task Unknown_provider_usage_keeps_the_attempt_reservation_for_reconciliation() =>
+        WithDatabaseAsync(async connection =>
+        {
+            var userId = Guid.NewGuid();
+            var departmentId = Guid.NewGuid();
+            var conversationId = Guid.NewGuid();
+            var providerId = Guid.NewGuid();
+            var modelId = Guid.NewGuid();
+            await using (var database = new NpgsqlConnection(connection))
+            {
+                await database.OpenAsync();
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO ai_orchestration.department (department_id, department_name)
+                    VALUES (@departmentId, 'Unknown usage test');
+                    INSERT INTO ai_orchestration.app_user
+                        (user_id, email, password_hash, role_code, department_id,
+                         first_name, last_name, status)
+                    VALUES (@userId, 'unknown-usage@example.test', 'unused', 'USER', @departmentId,
+                        'Unknown', 'Usage', 'ACTIVE');
+                    INSERT INTO ai_orchestration.conversation
+                        (conversation_id, user_id, department_id)
+                    VALUES (@conversationId, @userId, @departmentId);
+                    INSERT INTO ai_orchestration.ai_provider
+                        (provider_id, provider_name, base_url)
+                    VALUES (@providerId, 'Unknown usage provider', 'https://provider.example.test');
+                    INSERT INTO ai_orchestration.ai_model
+                        (model_id, provider_id, provider_model_key, display_name, context_window_tokens)
+                    VALUES (@modelId, @providerId, 'unknown-model', 'Unknown model', 4096);
+                    INSERT INTO ai_orchestration.department_model (department_id, model_id)
+                    VALUES (@departmentId, @modelId);
+                    INSERT INTO ai_orchestration.routing_policy
+                        (policy_name, model_id, task_category, scope_type, priority, created_by)
+                    VALUES ('Unknown usage route', @modelId, 'GENERAL_PURPOSE', 'GLOBAL', 1, @userId);
+                    INSERT INTO ai_orchestration.model_pricing
+                        (model_id, version_number, input_cost_per_million_tokens,
+                         output_cost_per_million_tokens, effective_from)
+                    VALUES (@modelId, 1, 10, 20, now());
+                    INSERT INTO ai_orchestration.credit_account
+                        (scope_type, department_id, available_credits)
+                    VALUES ('DEPARTMENT', @departmentId, 100);
+                    """, database);
+                seed.Parameters.AddWithValue("departmentId", departmentId);
+                seed.Parameters.AddWithValue("userId", userId);
+                seed.Parameters.AddWithValue("conversationId", conversationId);
+                seed.Parameters.AddWithValue("providerId", providerId);
+                seed.Parameters.AddWithValue("modelId", modelId);
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            var options = new DbContextOptionsBuilder<OrchestraDbContext>().UseNpgsql(connection).Options;
+            await using var db = new OrchestraDbContext(options);
+            using var configuration = new ConfigurationManager();
+            configuration["AiService:BaseUrl"] = "http://ai-service.example.test/";
+            configuration["AiService:ServiceToken"] = "test-service-token";
+            configuration["AiChat:MaxOutputTokens"] = "64";
+            var credits = new ChatCredits(db);
+            var prepared = await new ChatPreparationService(db, credits, configuration)
+                .PrepareAsync(userId, conversationId, "Unknown usage", "unknown", default);
+            using var handler = new ChatSelectionHandler(
+                $$"""
+                event: model
+                data: {"modelId":"{{modelId}}","providerId":"{{providerId}}"}
+
+                event: token
+                data: {"text":"Partial answer"}
+
+                event: error
+                data: {"safeErrorCategory":"PROVIDER_TIMEOUT","providerRequestId":"provider-uncertain"}
+                """);
+            using var client = new HttpClient(handler) { BaseAddress = new Uri(configuration["AiService:BaseUrl"]!) };
+            var execution = new ChatExecutionService(credits, new ChatRequestStateService(db), client,
+                configuration, NullLogger<ChatExecutionService>.Instance);
+            await execution.StreamAsync(prepared, (_, _, _) => Task.CompletedTask, default);
+
+            var request = await db.AiRequests.AsNoTracking()
+                .SingleAsync(x => x.RequestId == prepared.RequestId);
+            var attempt = await db.RequestRoutingAttempts.AsNoTracking()
+                .SingleAsync(x => x.RequestId == prepared.RequestId);
+            var account = await db.CreditAccounts.AsNoTracking()
+                .SingleAsync(x => x.DepartmentId == departmentId);
+            Assert.Equal("RECONCILIATION_REQUIRED", request.Status);
+            Assert.Equal("UNKNOWN", attempt.Status);
+            Assert.Equal("provider-uncertain", attempt.ProviderRequestId);
+            Assert.Null(attempt.InputTokens);
+            Assert.Null(attempt.OutputTokens);
+            Assert.Equal(request.ChatReservedCredits, attempt.ReservedCredits);
+            Assert.Equal(95.968m, account.AvailableCredits);
+            Assert.Equal(4.032m, account.ReservedCredits);
+            Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == prepared.RequestId && x.EntryType == "RESERVE"));
+            Assert.Equal(0, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == prepared.RequestId &&
+                (x.EntryType == "CONSUME" || x.EntryType == "RELEASE")));
+
+            var reconciliation = new ReconcileChatUsageRequest(
+                ConfirmedNoCharge: false,
+                InputTokens: 20,
+                OutputTokens: 10,
+                ProviderRequestId: "provider-uncertain",
+                Note: "Usage confirmed against provider record usage-123.");
+            var resolved = await credits.ReconcileUnknownUsageAsync(
+                prepared.RequestId, userId, reconciliation, default);
+            Assert.Equal(0.011m, resolved.CreditsCharged);
+            Assert.Equal(4.021m, resolved.CreditsReleased);
+            Assert.Equal(99.989m, resolved.AvailableCredits);
+            Assert.Equal(0m, resolved.ReservedCredits);
+
+            request = await db.AiRequests.AsNoTracking()
+                .SingleAsync(x => x.RequestId == prepared.RequestId);
+            attempt = await db.RequestRoutingAttempts.AsNoTracking()
+                .SingleAsync(x => x.RequestId == prepared.RequestId);
+            account = await db.CreditAccounts.AsNoTracking()
+                .SingleAsync(x => x.DepartmentId == departmentId);
+            var usage = await db.UsageRecords.AsNoTracking()
+                .SingleAsync(x => x.RequestId == prepared.RequestId);
+            Assert.Equal("FAILED", request.Status);
+            Assert.Equal("FAILED", attempt.Status);
+            Assert.Equal("PROVIDER_OUTCOME_RECONCILED", attempt.ErrorCode);
+            Assert.Equal(userId, attempt.ReconciledByUserId);
+            Assert.False(attempt.ReconciliationConfirmedNoCharge);
+            Assert.Equal(reconciliation.Note, attempt.ReconciliationNote);
+            Assert.Equal("SETTLED", usage.SettlementStatus);
+            Assert.Equal(0.011m, usage.CreditsConsumed);
+            Assert.Equal(99.989m, account.AvailableCredits);
+            Assert.Equal(0m, account.ReservedCredits);
+            Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == prepared.RequestId && x.EntryType == "CONSUME"));
+            Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == prepared.RequestId && x.EntryType == "RELEASE"));
+
+            var replayedResolution = await credits.ReconcileUnknownUsageAsync(
+                prepared.RequestId, userId, reconciliation, default);
+            Assert.Equal(resolved.CreditsCharged, replayedResolution.CreditsCharged);
+            Assert.Equal(resolved.CreditsReleased, replayedResolution.CreditsReleased);
+            Assert.Equal(1, await db.UsageRecords.CountAsync(x => x.RequestId == prepared.RequestId));
+            Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == prepared.RequestId && x.EntryType == "CONSUME"));
+
+            var noChargePrepared = await new ChatPreparationService(db, credits, configuration)
+                .PrepareAsync(userId, conversationId, "Confirmed no charge", "no-charge", default);
+            using var noChargeHandler = new ChatSelectionHandler(
+                $$"""
+                event: model
+                data: {"modelId":"{{modelId}}","providerId":"{{providerId}}"}
+
+                event: error
+                data: {"safeErrorCategory":"PROVIDER_TIMEOUT","providerRequestId":"provider-no-charge"}
+                """);
+            using var noChargeClient = new HttpClient(noChargeHandler)
+                { BaseAddress = new Uri(configuration["AiService:BaseUrl"]!) };
+            var noChargeExecution = new ChatExecutionService(credits,
+                new ChatRequestStateService(db), noChargeClient, configuration,
+                NullLogger<ChatExecutionService>.Instance);
+            await noChargeExecution.StreamAsync(noChargePrepared, (_, _, _) => Task.CompletedTask, default);
+            var noChargeResolution = new ReconcileChatUsageRequest(
+                ConfirmedNoCharge: true,
+                InputTokens: null,
+                OutputTokens: null,
+                ProviderRequestId: "provider-no-charge",
+                Note: "Provider confirmed that this request incurred no charge.");
+            var noChargeResult = await credits.ReconcileUnknownUsageAsync(
+                noChargePrepared.RequestId, userId, noChargeResolution, default);
+            Assert.Equal(0m, noChargeResult.CreditsCharged);
+            Assert.Equal(4.032m, noChargeResult.CreditsReleased);
+            Assert.Equal(99.989m, noChargeResult.AvailableCredits);
+            Assert.Equal(0m, noChargeResult.ReservedCredits);
+            Assert.Equal(0, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == noChargePrepared.RequestId && x.EntryType == "CONSUME"));
+            Assert.Equal(1, await db.CreditLedgerEntries.CountAsync(x =>
+                x.RequestId == noChargePrepared.RequestId && x.EntryType == "RELEASE"));
+            var noChargeUsage = await db.UsageRecords.AsNoTracking()
+                .SingleAsync(x => x.RequestId == noChargePrepared.RequestId);
+            Assert.Equal(0, noChargeUsage.InputTokens);
+            Assert.Equal(0, noChargeUsage.OutputTokens);
+            Assert.Equal(0m, noChargeUsage.CreditsConsumed);
+        });
+
+    [PostgresFact]
+    [Trait("Category", "PostgreSQL")]
+    public Task Chat_attempt_migration_preserves_existing_ledger_and_backfills_selected_requests() =>
+        WithDatabaseAsync(async connection =>
+        {
+            var userId = Guid.NewGuid();
+            var departmentId = Guid.NewGuid();
+            var conversationId = Guid.NewGuid();
+            var providerId = Guid.NewGuid();
+            var modelId = Guid.NewGuid();
+            var pricingId = Guid.NewGuid();
+            var requestId = Guid.NewGuid();
+            await using var database = new NpgsqlConnection(connection);
+            await database.OpenAsync();
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO ai_orchestration.department (department_id, department_name)
+                VALUES (@departmentId, 'Migration test');
+                INSERT INTO ai_orchestration.app_user
+                    (user_id, email, password_hash, role_code, department_id, first_name, last_name, status)
+                VALUES (@userId, 'migration-chat@example.test', 'unused', 'USER', @departmentId,
+                    'Migration', 'Test', 'ACTIVE');
+                INSERT INTO ai_orchestration.conversation (conversation_id, user_id, department_id)
+                VALUES (@conversationId, @userId, @departmentId);
+                INSERT INTO ai_orchestration.ai_provider (provider_id, provider_name, base_url)
+                VALUES (@providerId, 'Migration provider', 'https://provider.example.test');
+                INSERT INTO ai_orchestration.ai_model
+                    (model_id, provider_id, provider_model_key, display_name)
+                VALUES (@modelId, @providerId, 'migration-model', 'Migration model');
+                INSERT INTO ai_orchestration.model_pricing
+                    (pricing_id, model_id, version_number, input_cost_per_million_tokens,
+                     output_cost_per_million_tokens, effective_from)
+                VALUES (@pricingId, @modelId, 1, 10, 20, now() - INTERVAL '1 day');
+                INSERT INTO ai_orchestration.credit_account
+                    (scope_type, department_id, available_credits, reserved_credits)
+                VALUES ('DEPARTMENT', @departmentId, 20, 3);
+                INSERT INTO ai_orchestration.ai_request
+                    (request_id, conversation_id, idempotency_key, prompt_text, selected_model_id,
+                     provider_request_id, status, requested_at, started_at, completed_at,
+                     chat_pricing_id, chat_reserved_credits)
+                VALUES (@requestId, @conversationId, 'migration-chat-request', 'Hello', @modelId,
+                     'legacy-provider-request', 'COMPLETED', now() - INTERVAL '5 minutes',
+                     now() - INTERVAL '4 minutes', now() - INTERVAL '3 minutes', @pricingId, 3);
+                INSERT INTO ai_orchestration.usage_record
+                    (request_id, pricing_id, input_tokens, output_tokens, monetary_cost,
+                     credits_consumed, settlement_status, recorded_at, settled_at)
+                VALUES (@requestId, @pricingId, 10, 2, 0.001, 1, 'SETTLED',
+                     now() - INTERVAL '3 minutes', now() - INTERVAL '3 minutes');
+                INSERT INTO ai_orchestration.credit_ledger_entry
+                    (credit_account_id, request_id, entry_type, amount, available_delta,
+                     reserved_delta, available_balance_after, reserved_balance_after,
+                     idempotency_key, correlation_id)
+                SELECT credit_account_id, @requestId, 'CONSUME', 1, 0, -1, 20, 3,
+                       'migration-chat-consume', gen_random_uuid()
+                FROM ai_orchestration.credit_account
+                WHERE scope_type = 'DEPARTMENT' AND department_id = @departmentId;
+                """, database))
+            {
+                seed.Parameters.AddWithValue("departmentId", departmentId);
+                seed.Parameters.AddWithValue("userId", userId);
+                seed.Parameters.AddWithValue("conversationId", conversationId);
+                seed.Parameters.AddWithValue("providerId", providerId);
+                seed.Parameters.AddWithValue("modelId", modelId);
+                seed.Parameters.AddWithValue("pricingId", pricingId);
+                seed.Parameters.AddWithValue("requestId", requestId);
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            var migration = Path.Combine(Path.GetDirectoryName(FindSchemaFile())!,
+                "014_chat_attempt_tracking.sql");
+            await using (var apply = new NpgsqlCommand(await File.ReadAllTextAsync(migration), database))
+                await apply.ExecuteNonQueryAsync();
+
+            await using var verify = new NpgsqlCommand("""
+                SELECT request.task_category, attempt.attempt_number, attempt.status,
+                       attempt.pricing_id, attempt.input_cost_per_million_tokens,
+                       attempt.output_cost_per_million_tokens, attempt.provider_request_id,
+                       attempt.input_tokens, attempt.output_tokens, attempt.credits_consumed,
+                       request.chat_reserved_credits,
+                       account.available_credits, account.reserved_credits,
+                       (SELECT COUNT(*) FROM ai_orchestration.credit_ledger_entry
+                        WHERE request_id = request.request_id),
+                       (SELECT COUNT(*) FROM ai_orchestration.credit_ledger_entry
+                        WHERE request_id = request.request_id AND routing_attempt_id IS NOT NULL)
+                FROM ai_orchestration.ai_request AS request
+                JOIN ai_orchestration.request_routing_attempt AS attempt
+                  ON attempt.request_id = request.request_id
+                JOIN ai_orchestration.conversation AS conversation
+                  ON conversation.conversation_id = request.conversation_id
+                JOIN ai_orchestration.credit_account AS account
+                  ON account.department_id = conversation.department_id
+                WHERE request.request_id = @requestId
+                """, database);
+            verify.Parameters.AddWithValue("requestId", requestId);
+            await using var row = await verify.ExecuteReaderAsync();
+            Assert.True(await row.ReadAsync());
+            Assert.Equal("GENERAL_PURPOSE", row.GetString(0));
+            Assert.Equal(1, row.GetInt32(1));
+            Assert.Equal("SUCCEEDED", row.GetString(2));
+            Assert.Equal(pricingId, row.GetGuid(3));
+            Assert.Equal(10m, row.GetDecimal(4));
+            Assert.Equal(20m, row.GetDecimal(5));
+            Assert.Equal("legacy-provider-request", row.GetString(6));
+            Assert.Equal(10, row.GetInt32(7));
+            Assert.Equal(2, row.GetInt32(8));
+            Assert.Equal(1m, row.GetDecimal(9));
+            Assert.Equal(3m, row.GetDecimal(10));
+            Assert.Equal(20m, row.GetDecimal(11));
+            Assert.Equal(3m, row.GetDecimal(12));
+            Assert.Equal(1L, row.GetInt64(13));
+            Assert.Equal(0L, row.GetInt64(14));
+        }, applyAttemptMigration: false);
 
     private sealed class ChatSelectionHandler(string stream) : HttpMessageHandler
     {
@@ -1127,7 +1559,10 @@ public sealed class PostgresAuthFlowTests
         }
     }
 
-    private static async Task WithDatabaseAsync(Func<string, Task> test)
+    private static Task WithDatabaseAsync(Func<string, Task> test) =>
+        WithDatabaseAsync(test, applyAttemptMigration: true);
+
+    private static async Task WithDatabaseAsync(Func<string, Task> test, bool applyAttemptMigration)
     {
         var source = Environment.GetEnvironmentVariable("ORCHESTRA_TEST_ADMIN_CONNECTION") ??
             new ConfigurationBuilder().AddUserSecrets(typeof(Program).Assembly, optional: true)
@@ -1149,7 +1584,7 @@ public sealed class PostgresAuthFlowTests
                 await database.OpenAsync();
                 var baseline = FindSchemaFile();
                 var migrations = Path.GetDirectoryName(baseline)!;
-                foreach (var file in new[] { baseline, Path.Combine(migrations, "002_user_avatar.sql"),
+                var setupFiles = new List<string> { baseline, Path.Combine(migrations, "002_user_avatar.sql"),
                     Path.Combine(migrations, "003_api_stored_procedures.sql"),
                     Path.Combine(migrations, "004_model_creation_procedure.sql"),
                     Path.Combine(migrations, "004_platform_setting_procedures.sql"),
@@ -1165,9 +1600,17 @@ public sealed class PostgresAuthFlowTests
                     Path.Combine(migrations, "009_routing_policy_uniqueness_and_reads.sql"),
                     Path.Combine(migrations, "010_routing_policy_delete_feedback.sql"),
                     Path.Combine(migrations, "011_conversation_chat.sql"),
+                    Path.Combine(migrations, "011_credit_request_user_accounts_and_review.sql"),
+                    Path.Combine(migrations, "011_credit_summary.sql"),
                     Path.Combine(migrations, "012_notification_dismissal_and_ai_cancellation.sql"),
                     Path.Combine(migrations, "013_notification_scopes_and_user_state.sql"),
-                    Path.Combine(migrations, "013_usage_timeseries.sql") })
+                    Path.Combine(migrations, "013_usage_timeseries.sql") };
+                if (applyAttemptMigration)
+                {
+                    setupFiles.Add(Path.Combine(migrations, "014_chat_attempt_tracking.sql"));
+                    setupFiles.Add(Path.Combine(migrations, "015_chat_usage_reconciliation.sql"));
+                }
+                foreach (var file in setupFiles)
                 {
                     await using var apply = new NpgsqlCommand(await File.ReadAllTextAsync(file), database);
                     await apply.ExecuteNonQueryAsync();

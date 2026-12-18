@@ -135,6 +135,7 @@ class Generation:
     cancel_reason: CancellationReason | None = None
     text: list[str] = field(default_factory=list)
     usage: ProviderUsage | None = None
+    provider_request_id: str | None = None
 
     def cancel(self, reason: CancellationReason) -> None:
         if self.cancel_reason is None:
@@ -368,6 +369,8 @@ async def stream_chat(registry: Generations, generation: Generation,
                     if chunk is None:
                         break
                     reference = chunk.get("id") or reference
+                    if isinstance(reference, str) and 0 < len(reference) <= 255:
+                        generation.provider_request_id = reference
                     usage = read_usage(chunk.get("usage"), reference)
                     if usage is not None:
                         generation.usage = usage
@@ -394,17 +397,26 @@ async def stream_chat(registry: Generations, generation: Generation,
                     terminal = True
                     registry.finish(generation)
                     if failure is not None:
-                        yield format_event("error", {"safeErrorCategory": failure, "partialOutput": "".join(generation.text)})
+                        payload = {"safeErrorCategory": failure, "partialOutput": "".join(generation.text)}
+                        if generation.provider_request_id is not None:
+                            payload["providerRequestId"] = generation.provider_request_id
+                        yield format_event("error", payload)
                     else:
                         status = completion_with_usage(generation.usage, finish_reason)
-                        yield format_event("completed", {"status": status})
+                        payload = {"status": status}
+                        if generation.provider_request_id is not None and generation.usage is None:
+                            payload["providerRequestId"] = generation.provider_request_id
+                        yield format_event("completed", payload)
         if not terminal and generation.cancel_reason:
             terminal = True
             result = generation.cancellation_result("cancelled")
             registry.finish(generation)
-            yield format_event("cancelled", {"partialOutput": result.partial_output,
-                                             "usage": result.usage.model_dump(by_alias=True) if result.usage else None,
-                                             "providerStarted": result.provider_started})
+            payload = {"partialOutput": result.partial_output,
+                       "usage": result.usage.model_dump(by_alias=True) if result.usage else None,
+                       "providerStarted": result.provider_started}
+            if generation.provider_request_id is not None:
+                payload["providerRequestId"] = generation.provider_request_id
+            yield format_event("cancelled", payload)
     finally:
         if not terminal:
             generation.cancel("client_disconnected")

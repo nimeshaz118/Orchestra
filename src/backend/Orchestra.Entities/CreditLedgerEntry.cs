@@ -13,6 +13,8 @@ public partial class CreditLedgerEntry
 
     public Guid? CreditRequestId { get; set; }
 
+    public Guid? RoutingAttemptId { get; set; }
+
     public Guid? ReservationId { get; set; }
 
     public string EntryType { get; set; } = null!;

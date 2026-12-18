@@ -17,6 +17,12 @@ public partial class AiRequest
 
     public string? Intent { get; set; }
 
+    public string TaskCategory { get; set; } = "GENERAL_PURPOSE";
+
+    public Guid? ChatSelectionPolicyId { get; set; }
+
+    public decimal? ChatBudgetCapUsd { get; set; }
+
     public Guid? SelectedModelId { get; set; }
 
     public string? ProviderRequestId { get; set; }

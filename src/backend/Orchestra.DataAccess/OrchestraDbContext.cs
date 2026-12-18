@@ -658,6 +658,7 @@ public partial class OrchestraDbContext : DbContext
                 .HasColumnName("idempotency_key");
             entity.Property(e => e.PerformedByUserId).HasColumnName("performed_by_user_id");
             entity.Property(e => e.RequestId).HasColumnName("request_id");
+            entity.Property(e => e.RoutingAttemptId).HasColumnName("routing_attempt_id");
             entity.Property(e => e.ReservationId).HasColumnName("reservation_id");
             entity.Property(e => e.ReservedBalanceAfter)
                 .HasPrecision(20, 8)
@@ -683,6 +684,12 @@ public partial class OrchestraDbContext : DbContext
             entity.HasOne(d => d.Request).WithMany(p => p.CreditLedgerEntries)
                 .HasForeignKey(d => d.RequestId)
                 .HasConstraintName("credit_ledger_entry_request_id_fkey");
+
+            entity.HasOne<RequestRoutingAttempt>()
+                .WithMany()
+                .HasForeignKey(d => d.RoutingAttemptId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("credit_ledger_entry_routing_attempt_id_fkey");
         });
 
         modelBuilder.Entity<Department>(entity =>
@@ -1134,15 +1141,39 @@ public partial class OrchestraDbContext : DbContext
                 .HasColumnName("routing_attempt_id");
             entity.Property(e => e.AttemptNumber).HasColumnName("attempt_number");
             entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
+            entity.Property(e => e.CreditsConsumed)
+                .HasPrecision(20, 8)
+                .HasColumnName("credits_consumed");
             entity.Property(e => e.ErrorCode)
                 .HasMaxLength(100)
                 .HasColumnName("error_code");
+            entity.Property(e => e.InputTokens).HasColumnName("input_tokens");
+            entity.Property(e => e.InputCostPerMillionTokens)
+                .HasPrecision(20, 8)
+                .HasColumnName("input_cost_per_million_tokens");
             entity.Property(e => e.ModelId).HasColumnName("model_id");
+            entity.Property(e => e.MonetaryCost)
+                .HasPrecision(20, 10)
+                .HasColumnName("monetary_cost");
+            entity.Property(e => e.OutputTokens).HasColumnName("output_tokens");
+            entity.Property(e => e.OutputCostPerMillionTokens)
+                .HasPrecision(20, 8)
+                .HasColumnName("output_cost_per_million_tokens");
+            entity.Property(e => e.PricingId).HasColumnName("pricing_id");
+            entity.Property(e => e.ReconciledAt).HasColumnName("reconciled_at");
+            entity.Property(e => e.ReconciledByUserId).HasColumnName("reconciled_by_user_id");
+            entity.Property(e => e.ReconciliationConfirmedNoCharge)
+                .HasColumnName("reconciliation_confirmed_no_charge");
+            entity.Property(e => e.ReconciliationNote).HasColumnName("reconciliation_note");
             entity.Property(e => e.ProviderRequestId)
                 .HasMaxLength(255)
                 .HasColumnName("provider_request_id");
             entity.Property(e => e.RequestId).HasColumnName("request_id");
+            entity.Property(e => e.ReservedCredits)
+                .HasPrecision(20, 8)
+                .HasColumnName("reserved_credits");
             entity.Property(e => e.RoutingReason).HasColumnName("routing_reason");
+            entity.Property(e => e.RoutingPolicyId).HasColumnName("routing_policy_id");
             entity.Property(e => e.StartedAt)
                 .HasDefaultValueSql("now()")
                 .HasColumnName("started_at");
@@ -1159,6 +1190,16 @@ public partial class OrchestraDbContext : DbContext
                 .HasForeignKey(d => d.RequestId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("request_routing_attempt_request_id_fkey");
+
+            entity.HasOne<ModelPricing>()
+                .WithMany()
+                .HasForeignKey(e => e.PricingId)
+                .HasConstraintName("request_routing_attempt_pricing_id_fkey");
+
+            entity.HasOne<RoutingPolicy>()
+                .WithMany()
+                .HasForeignKey(e => e.RoutingPolicyId)
+                .HasConstraintName("request_routing_attempt_routing_policy_id_fkey");
         });
 
         modelBuilder.Entity<Role>(entity =>

@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Orchestra.Api.Data;
+using Orchestra.Api.Models.Entities;
 
 namespace Orchestra.Api.Modules.Conversations;
 
@@ -19,14 +20,40 @@ public sealed class ChatRequestStateService(OrchestraDbContext db)
 
     public async Task RecordSelectionAsync(Guid requestId, ChatModelCandidate candidate, CancellationToken ct)
     {
-        var saved = await db.AiRequests.Where(x => x.RequestId == requestId &&
-                x.Status == "PROCESSING" && x.SelectedModelId == null)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.SelectedModelId, candidate.ModelId)
-                .SetProperty(x => x.ChatPricingId, candidate.PricingId)
-                .SetProperty(x => x.UpdatedAt, DateTime.UtcNow), ct);
-        if (saved != 1)
+        db.ChangeTracker.Clear();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
+        var request = await db.AiRequests.SingleAsync(x => x.RequestId == requestId, ct);
+        if (request.Status != "PROCESSING" || request.SelectedModelId is not null)
             throw new InvalidOperationException("The selected chat model could not be recorded.");
+
+        var attemptNumber = await db.RequestRoutingAttempts
+            .Where(x => x.RequestId == requestId)
+            .Select(x => x.AttemptNumber)
+            .DefaultIfEmpty(0)
+            .MaxAsync(ct) + 1;
+        var now = DateTime.UtcNow;
+        request.SelectedModelId = candidate.ModelId;
+        request.ChatPricingId = candidate.PricingId;
+        request.ProviderRequestId = null;
+        request.UpdatedAt = now;
+        db.RequestRoutingAttempts.Add(new RequestRoutingAttempt
+        {
+            RoutingAttemptId = Guid.NewGuid(),
+            RequestId = requestId,
+            AttemptNumber = attemptNumber,
+            ModelId = candidate.ModelId,
+            RoutingPolicyId = candidate.RoutingPolicyId,
+            PricingId = candidate.PricingId,
+            InputCostPerMillionTokens = candidate.InputCostPerMillionTokens,
+            OutputCostPerMillionTokens = candidate.OutputCostPerMillionTokens,
+            RoutingReason = candidate.RoutingReason,
+            Status = "SENT",
+            StartedAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
     }
 
     public async Task<ChatReplayState> GetReplayAsync(Guid requestId, CancellationToken ct)
