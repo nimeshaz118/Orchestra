@@ -11,7 +11,7 @@ namespace Orchestra.Api.Modules.Conversations;
 
 public sealed record ChatPlan(PlanSnapshot Snapshot, PlanDecision Decision, PlanCandidate Selected);
 
-public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient client, IConfiguration config)
+public sealed partial class ChatPlanningService(OrchestraDbContext db, IChatPlanClient client, IConfiguration config)
 {
     private const int MaxInput = 32_000;
 
@@ -40,7 +40,7 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
     }
 
     internal async Task<PlanSnapshot> SnapshotAsync(Guid userId, Guid conversationId, string prompt,
-        CancellationToken ct, Guid? excludeRequestId = null)
+        CancellationToken ct, Guid? excludeRequestId = null, decimal currentHold = 0)
     {
         var output = config.GetValue<int?>("AiChat:MaxOutputTokens") ?? 2048;
         var rate = config.GetValue<decimal?>("AiChat:CreditsPerUsd") ?? 1000m;
@@ -77,6 +77,11 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
             .Reverse().ToList().AsReadOnly();
 
         var now = DateTime.UtcNow;
+        // Price the current request against its own hold plus remaining headroom.
+        // AccountQuery is untracked. No balance is modified by this calculation.
+        if (currentHold < 0 || currentHold > account.ReservedCredits) throw Stale();
+        account.ReservedCredits -= currentHold;
+        account.AvailableCredits += currentHold;
         var budget = await BudgetAsync(account, department, now, ct);
         var (candidates, revisions) = await CatalogAsync(department, now, ct);
         var version = ConversationsService.Hash(JsonSerializer.Serialize(new
@@ -169,7 +174,7 @@ public sealed class ChatPlanningService(OrchestraDbContext db, IChatPlanClient c
                 model.QualityTier / 5m, metric?.AverageResponseTimeMs, metric?.MeasurementWindowEnd, model.DisplayName)
             {
                 Binding = ConversationsService.Hash(JsonSerializer.Serialize(new
-                    { model.ProviderModelKey, ProviderUpdated = row.UpdatedAt, PolicyUpdated = policy.UpdatedAt }))
+                    { model.ProviderModelKey, ModelUpdated = model.UpdatedAt, ProviderUpdated = row.UpdatedAt, PolicyUpdated = policy.UpdatedAt }))
             });
         }
         var revisions = ConversationsService.Hash(JsonSerializer.Serialize(rows.Select(r =>

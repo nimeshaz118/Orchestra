@@ -13,7 +13,7 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
     private static readonly ConcurrentDictionary<string, TaskCompletionSource> Pending = new();
 
     public async Task<PreparedChat> PrepareAsync(Guid userId, Guid conversationId,
-        string? content, string? clientKey, CancellationToken ct)
+        string? content, string? clientKey, CancellationToken ct, bool stream = true)
     {
         var prompt = content?.Trim();
         if (prompt is null || prompt.Length is < 1 or > 20_000)
@@ -29,7 +29,7 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
             if (owner == signal) break;
             await owner.Task.WaitAsync(ct);
         }
-        try { return await PrepareOnceAsync(userId, conversationId, prompt, key, ct); }
+        try { return await PrepareOnceAsync(userId, conversationId, prompt, key, stream, ct); }
         finally
         {
             Pending.TryRemove(key, out _);
@@ -38,7 +38,7 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
     }
 
     private async Task<PreparedChat> PrepareOnceAsync(Guid userId, Guid conversationId, string prompt,
-        string key, CancellationToken ct)
+        string key, bool stream, CancellationToken ct)
     {
         var replay = await ReplayAsync(userId, conversationId, key, prompt, ct);
         if (replay != null) return replay;
@@ -79,14 +79,15 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
             StartedAt = now, UpdatedAt = now
         };
         db.AiRequests.Add(request);
-        db.RequestRoutingAttempts.Add(new RequestRoutingAttempt
+        var attempt = new RequestRoutingAttempt
         {
             RoutingAttemptId = Guid.NewGuid(), RequestId = request.RequestId, AttemptNumber = 1,
             ModelId = selected.ModelId, Status = "SELECTED", StartedAt = now,
             PolicyVersion = snapshot.PolicyVersion, PricingId = selected.PricingId,
             PricingVersion = selected.PricingVersion, InputUsdPerMillion = selected.InputUsdPerMillion,
             OutputUsdPerMillion = selected.OutputUsdPerMillion, RoutingReason = selected.PolicyId.ToString()
-        });
+        };
+        db.RequestRoutingAttempts.Add(attempt);
         await db.SaveChangesAsync(ct);
         db.ConversationMessages.Add(new ConversationMessage
         {
@@ -97,12 +98,14 @@ public sealed class ChatPreparationService(OrchestraDbContext db, ChatCredits cr
         await db.SaveChangesAsync(ct);
         await db.Conversations.Where(x => x.ConversationId == conversationId)
             .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now), ct);
-        await tx.CommitAsync(ct);
         var candidate = new ChatModelCandidate(selected.ModelId, selected.ProviderId, selected.DisplayName,
             selected.PricingId, selected.ContextLimit);
-        return new PreparedChat(request.RequestId, new ChatDispatch(userId, conversationId, request.CorrelationId,
+        var dispatch = new ChatDispatch(userId, conversationId, request.CorrelationId,
             snapshot.DepartmentId, prompt, snapshot.RecentHistory, [candidate], snapshot.InputBound, snapshot.MaxOutputTokens,
-            new ChatRoute(plan, 0, 1, request.RequestId, new HashSet<Guid>())));
+            new ChatRoute(plan, 0, 1, request.RequestId, new HashSet<Guid>()));
+        dispatch = await planner.ApproveAsync(dispatch, attempt, snapshot, selected, stream, ct);
+        await tx.CommitAsync(ct);
+        return new PreparedChat(request.RequestId, dispatch);
     }
 
     private async Task<PreparedChat?> ReplayAsync(Guid userId, Guid conversationId, string key, string prompt,

@@ -42,8 +42,8 @@ public sealed partial class ChatCredits
         account.AvailableCredits += released;
         account.ReservedCredits -= released;
         account.Version++;
-        AddLedger(account, request, dispatch.UserId, "RELEASE", released, released, -released, current);
         CompleteAttempt(current, "FAILED", reason);
+        AddLedger(account, request, dispatch.UserId, "RELEASE", released, released, -released, current);
         Audit(request, "CHAT_RELEASED", 0, released);
         request.ChatReservedCredits = 0;
         // The quota query must see this release. The transaction still owns both row locks.
@@ -104,11 +104,14 @@ public sealed partial class ChatCredits
                     db.RequestRoutingAttempts.Add(next);
                     Reserve(account, request, choice.EstimatedCredits, dispatch.UserId, next);
                     await db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
                     var selected = new ChatModelCandidate(candidate.ModelId, candidate.ProviderId, candidate.DisplayName,
                         candidate.PricingId, candidate.ContextLimit);
-                    return (dispatch with { Candidates = [selected], Route = new ChatRoute(original, index,
-                        next.AttemptNumber, next.RoutingAttemptId, blocked) }, released, false);
+                    var replacement = dispatch with { Candidates = [selected], Route = new ChatRoute(original, index,
+                        next.AttemptNumber, next.RoutingAttemptId, blocked) };
+                    replacement = await planner.ApproveAsync(replacement, next, fresh, candidate,
+                        dispatch.Envelope!.Stream, ct);
+                    await tx.CommitAsync(ct);
+                    return (replacement, released, false);
                 }
             }
         }

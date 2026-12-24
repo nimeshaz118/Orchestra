@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using Orchestra.Api.Common;
+using Orchestra.Api.Modules.Conversations;
+using Orchestra.Api.Modules.Maintenance;
 
 namespace Orchestra.Api.Modules.Catalog;
 
@@ -28,6 +30,22 @@ public sealed class ReadinessCatalogController(ReadinessCatalog catalog, IConfig
             throw new ApiException(422, "INVALID_CHAT_MODEL_IDS", "Supply between 1 and 32 model IDs.");
 
         return Ok(await catalog.ListChatModelsAsync(request.ModelIds, request.DepartmentId, ct));
+    }
+
+    [HttpPost("/internal/v1/chat/claim")]
+    public async Task<ActionResult<List<ChatCatalogModel>>> Claim(ExecutionClaim claim,
+        [FromServices] ChatPlanningService planner, [FromServices] MaintenanceService maintenance,
+        CancellationToken ct)
+    {
+        RequireServiceToken();
+        if (!Guid.TryParse(Request.Headers["X-Correlation-Id"], out var correlation) ||
+            claim.Digest?.Length != 64 || (await maintenance.GetSystemStatusAsync(ct)).MaintenanceActive)
+            throw new ApiException(422, "EXECUTION_DENIED", "Execution is unavailable.");
+        try { return Ok(await planner.RedeemAsync(claim, correlation, catalog, ct)); }
+        catch (ApiException error) when (error.Code != "EXECUTION_REPLAY")
+        {
+            throw new ApiException(422, "EXECUTION_DENIED", "Approval no longer valid.");
+        }
     }
 
     private void RequireServiceToken()

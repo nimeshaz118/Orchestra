@@ -383,7 +383,7 @@ Avatar uploads must validate maximum size, allowed extensions, actual file signa
 
 ## 10. AI chat and orchestration
 
-See [the Nemotron agent guide](docs/agent-routing.md) for setup, code paths, a no-key demo and the failure matrix.
+See [the Week 2 runbook](docs/week2.md) and [the Nemotron agent guide](docs/agent-routing.md) for setup, code paths, a no-key demo and the failure matrix.
 
 ### Request flow
 

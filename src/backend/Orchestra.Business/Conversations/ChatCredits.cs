@@ -64,13 +64,17 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
 
     private void Audit(AiRequest request, string action, decimal amount, decimal released)
     {
+        var attempt = db.RequestRoutingAttempts.Local.Where(a => a.RequestId == request.RequestId)
+            .OrderByDescending(a => a.AttemptNumber).FirstOrDefault();
         db.AuditLogs.Add(new AuditLog
         {
             AuditLogId = Guid.NewGuid(), ActorRoleCode = "SYSTEM", Action = action, TargetType = "AI_REQUEST",
             TargetId = request.RequestId, CorrelationId = request.CorrelationId, Outcome = "SUCCESS",
             OccurredAt = DateTime.UtcNow, NewValues = JsonSerializer.Serialize(new
             {
-                request.Intent, request.SelectedModelId, request.ChatPricingId, request.Status, amount, released
+                request.Intent, request.SelectedModelId, request.ChatPricingId, request.Status, amount, released,
+                attemptId = attempt?.RoutingAttemptId, attemptNumber = attempt?.AttemptNumber,
+                attemptStatus = attempt?.Status, pricingVersion = attempt?.PricingVersion, reason = attempt?.ErrorCode
             }, JsonSerializerOptions.Web)
         });
     }
@@ -96,7 +100,7 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
         FinishBeforeProviderAsync(requestId, confirmedNoProvider: true, failureCode, ct);
 
     private async Task<(decimal Released, bool Cancelled)> FinishBeforeProviderAsync(Guid requestId,
-        bool confirmedNoProvider, string? failureCode, CancellationToken ct)
+        bool confirmedNoProvider, string? failureCode, CancellationToken ct, Guid? expiredAttempt = null)
     {
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -111,6 +115,11 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
             return (0, false);
 
         var attempt = await AttemptAsync(requestId, ct);
+        if (expiredAttempt is Guid expected && (attempt?.RoutingAttemptId != expected ||
+            !await db.Database.SqlQuery<int>($"""
+                SELECT 1 AS "Value" FROM ai_orchestration.chat_execution_grant
+                WHERE routing_attempt_id = {expected} AND claimed_at IS NULL AND expires_at <= statement_timestamp()
+                """).AnyAsync(ct))) return (0, false);
         var released = request.ChatReservedCredits;
         if (released > 0)
         {
@@ -142,7 +151,7 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
     }
 
     public async Task<(Guid? MessageId, decimal Charged, decimal Released, bool Cancelled, bool EmptyResponse)> SettleAsync(Guid requestId,
-        int input, int output, string text, bool providerCancelled, bool providerFailed, CancellationToken ct)
+        int input, int output, string text, bool providerCancelled, bool providerFailed, CancellationToken ct, int? latencyMs = null)
     {
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -205,6 +214,22 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
         request.CompletedAt = now;
         CompleteAttempt(attempt, request.Status == "COMPLETED" ? "SUCCEEDED" : "FAILED",
             cancelled ? "CANCELLED" : request.FailureCode);
+        if (latencyMs is >= 0 && attempt != null && request.Intent is "CODING" or "GENERAL_PURPOSE")
+        {
+            // One measured window per finalized attempt. No guessed cost for unknown outcomes.
+            var success = request.Status == "COMPLETED" ? 1 : 0;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE ai_orchestration.chat_execution_grant SET latency_ms = {latencyMs.Value}
+                    WHERE routing_attempt_id = {attempt.RoutingAttemptId};
+                INSERT INTO ai_orchestration.model_performance_metrics
+                    (model_id, task_category, total_requests, successful_requests, failed_requests,
+                     success_rate, average_response_time_ms, total_provider_cost, average_cost_per_request,
+                     currency, measurement_window_start, measurement_window_end)
+                VALUES ({attempt.ModelId}, {request.Intent}, 1, {success}, {1-success}, {100*success},
+                    {latencyMs.Value}, {usd}, {usd}, 'USD', {attempt.StartedAt},
+                    greatest(clock_timestamp(), {attempt.StartedAt} + interval '1 microsecond'))
+                """, ct);
+        }
         Audit(request, "CHAT_SETTLED", charged, refund);
         Guid? messageId = null;
         if (text.Length > 0 && !emptyResponse)
@@ -239,7 +264,7 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
     }
 
     public async Task<bool> MarkForReconciliationAsync(Guid requestId, string partial,
-        CancellationToken ct)
+        CancellationToken ct, Guid? abandonedAttempt = null)
     {
         db.ChangeTracker.Clear();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -247,6 +272,8 @@ public sealed partial class ChatCredits(OrchestraDbContext db)
             $"SELECT 1 FROM ai_orchestration.ai_request WHERE request_id = {requestId} FOR UPDATE", ct);
         var request = await db.AiRequests.SingleOrDefaultAsync(x => x.RequestId == requestId, ct);
         if (request is null || request.Status != "PROCESSING")
+            return false;
+        if (abandonedAttempt is Guid expected && (await AttemptAsync(requestId, ct))?.RoutingAttemptId != expected)
             return false;
         request.Status = "RECONCILIATION_REQUIRED";
         request.FailureCode = "PROVIDER_USAGE_UNKNOWN";

@@ -19,6 +19,7 @@ class CatalogTests(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(os.environ, {
             "ORCHESTRA_AI_SERVICE_TOKEN": "internal-token",
+            "ORCHESTRA_NEMOTRON_ENABLED": "false",
             "CATALOG_API_KEY": "provider-token",
         })
         environment.start()
@@ -72,6 +73,15 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(response.json(), {"status": "alive"})
         catalog.assert_not_called()
         self.connection.assert_not_called()
+
+    def test_missing_enabled_classifier_credential_prevents_readiness(self):
+        with patch.dict(os.environ, ORCHESTRA_NEMOTRON_ENABLED="true", NVIDIA_API_KEY=""), \
+                patch("main.load_readiness_providers") as catalog, TestClient(app) as client:
+            headers = {"Authorization": "Bearer internal-token"}
+            self.assertEqual(client.get("/health/live", headers=headers).status_code, 200)
+            self.assertEqual(client.get("/health/ready", headers=headers).status_code, 503)
+            catalog.assert_not_called()
+            self.connection.assert_not_called()
 
     def test_readiness_uses_catalog_and_keeps_ready_if_a_second_provider_works(self):
         providers = [

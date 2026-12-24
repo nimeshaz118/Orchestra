@@ -27,5 +27,6 @@ public sealed record ChatRoute(ChatPlan Original, int RankIndex, int AttemptNumb
 public sealed record ChatDispatch(Guid UserId, Guid ConversationId, Guid CorrelationId,
     Guid? DepartmentId, string Prompt, IReadOnlyList<ChatInputMessage> History,
     IReadOnlyList<ChatModelCandidate> Candidates, int MaxInputTokens, int MaxOutputTokens,
-    [property: JsonIgnore] ChatRoute? Route = null);
+    [property: JsonIgnore] ChatRoute? Route = null,
+    [property: JsonIgnore] ExecutionEnvelope? Envelope = null);
 public sealed record PreparedChat(Guid RequestId, ChatDispatch? Dispatch, MessageModelDto? ReplayedModel = null);

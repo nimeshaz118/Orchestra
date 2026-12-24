@@ -98,7 +98,7 @@ public sealed partial class WeekOneTests
             {
                 var expectedModel = model == 0 ? data.CodingId : Model(model);
                 Assert.Equal(expectedModel, result.SelectedModelId);
-                Assert.Equal(new[] { "request", "model", "token", "completed" }, events);
+                Assert.Equal(new[] { "request", "model", "token", "usage", "completed" }, events);
                 Assert.All(attempts.SkipLast(1), a => Assert.Equal("FAILED", a.Status));
                 Assert.Equal("SUCCEEDED", attempts.Last().Status);
                 var usage = await db.UsageRecords.AsNoTracking().SingleAsync();

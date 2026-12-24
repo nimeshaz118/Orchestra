@@ -30,11 +30,13 @@ RequestState = Literal["cancellation_requested", "cancelled", "completed", "not_
 
 
 class ChatHistoryEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=20_000)
 
 
 class ModelCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     model_id: UUID = Field(alias="modelId")
     provider_id: UUID = Field(alias="providerId")
     context_limit: int | None = Field(default=None, alias="contextLimit", gt=0)
@@ -67,6 +69,7 @@ class ServiceRestrictions(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     request_id: UUID = Field(alias="requestId")
     user_id: UUID = Field(alias="userId")
     conversation_id: UUID = Field(alias="conversationId")
@@ -107,6 +110,7 @@ class ChatResponse(BaseModel):
     usage: ProviderUsage | None
     completion_status: CompletionStatus = Field(serialization_alias="completionStatus")
     safe_error_category: str | None = Field(serialization_alias="safeErrorCategory")
+    provider_started: bool = Field(serialization_alias="providerStarted")
     provider_response_id: str | None = Field(serialization_alias="providerResponseId")
     provider_latency_ms: int | None = Field(serialization_alias="providerLatencyMs")
     finish_reason: str | None = Field(serialization_alias="finishReason")
@@ -222,6 +226,13 @@ class SelectedChat:
     messages: list[BaseMessage]
     max_output_tokens: int
 
+    def adapter(self) -> ProviderChatAdapter:
+        # Reserve the bounded answer budget for visible text on our approved NVIDIA reasoning model.
+        direct = (self.endpoint.address.hostname == "integrate.api.nvidia.com" and
+                  self.model.provider_model_key == "nvidia/nemotron-3.5-lightning-30b-a3b")
+        return ProviderChatAdapter(self.endpoint, self.model.provider_model_key, self.max_output_tokens,
+                                   enable_thinking=False if direct else None)
+
 
 def select_chat(request: ChatRequest, catalog: list[ChatCatalogModel],
                 endpoint_for: Callable[[ChatCatalogModel], ProviderEndpoint]) -> SelectedChat:
@@ -278,11 +289,14 @@ async def complete_chat(generation: Generation, chat: SelectedChat | None, respo
     reply = None
     latency_ms = None
     if chat is not None and not generation.cancel_reason:
-        adapter = ProviderChatAdapter(chat.endpoint, chat.model.provider_model_key, chat.max_output_tokens)
+        adapter = chat.adapter()
         started = monotonic()
         try:
-            reply = await asyncio.wait_for(asyncio.to_thread(adapter.complete, chat.messages, generation.call),
+            reply = await asyncio.wait_for(asyncio.to_thread(adapter.complete, chat.messages, generation.call,
+                                                             require_string_content=True),
                                            chat.endpoint.timeout_seconds)
+            if len(reply.text) > 200_000:
+                raise ProviderError(502, "Provider response too large.")
             generation.text.append(reply.text)
             generation.usage = reply.usage
             status = completion_with_usage(generation.usage, reply.finish_reason)
@@ -293,6 +307,9 @@ async def complete_chat(generation: Generation, chat: SelectedChat | None, respo
             generation.call.cancel()
             response.status_code = 504
             status, category = "outcome_uncertain", "PROVIDER_TIMEOUT"
+        except ProviderRejected as error:
+            raise HTTPException(503, "The provider rejected the request.", headers={
+                "X-Orchestra-Provider-Started": "false", "X-Orchestra-Rejection": error.rejection}) from None
         except ProviderError as error:
             response.status_code = error.status_code
             status, category = "outcome_uncertain", error.category
@@ -305,7 +322,7 @@ async def complete_chat(generation: Generation, chat: SelectedChat | None, respo
     if generation.cancel_reason:
         response.status_code = 200
         status, category = "cancelled", None
-    return ChatResponse(request_id=generation.request_id, answer="".join(generation.text),
+    return ChatResponse(request_id=generation.request_id, provider_started=generation.call.started, answer="".join(generation.text),
                         selected_model_id=chat.model.model_id if chat else None,
                         selected_provider_id=chat.model.provider_id if chat else None,
                         usage=generation.usage, completion_status=status, safe_error_category=category,
@@ -332,11 +349,12 @@ async def stream_chat(registry: Generations, generation: Generation,
         if chat is not None and not generation.cancel_reason:
             chunk_model = str(chat.model.model_id)
             yield format_event("model", {"modelId": chunk_model, "providerId": str(chat.model.provider_id)})
-            adapter = ProviderChatAdapter(chat.endpoint, chat.model.provider_model_key, chat.max_output_tokens)
+            adapter = chat.adapter()
             chunks = adapter.stream(chat.messages, generation.call)
             response_id = None
             failure = None
             rejection = None
+            text_length = 0
             finish_reason = None
             loop = asyncio.get_running_loop()
             started = loop.time()
@@ -359,6 +377,9 @@ async def stream_chat(registry: Generations, generation: Generation,
                     if chunk.finish_reason is not None:
                         finish_reason = chunk.finish_reason
                     if chunk.text:
+                        text_length += len(chunk.text)
+                        if text_length > 200_000:
+                            raise ProviderError(502, "Provider response too large.")
                         generation.text.append(chunk.text)
                         yield format_event("token", {"text": chunk.text})
             except ProviderCancelled:
@@ -391,7 +412,11 @@ async def stream_chat(registry: Generations, generation: Generation,
                                                      "partialOutput": "".join(generation.text), **metadata})
                     else:
                         status = completion_with_usage(generation.usage, finish_reason)
-                        yield format_event("completed", {"status": status, **metadata})
+                        if generation.usage is None:
+                            yield format_event("error", {"status": status, "safeErrorCategory": "PROVIDER_USAGE_UNAVAILABLE",
+                                                         "partialOutput": "".join(generation.text), **metadata})
+                        else:
+                            yield format_event("completed", {"status": status, **metadata})
         if not terminal and generation.cancel_reason:
             terminal = True
             result = generation.cancellation_result("cancelled")

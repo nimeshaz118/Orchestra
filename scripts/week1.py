@@ -41,16 +41,16 @@ def database():
 
 
 @contextmanager
-def private_service():
+def private_service(gateway="", *, live=False, shared_token=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{port}/"
-    token = secrets.token_hex(32)
-    env = os.environ | {"ORCHESTRA_AI_SERVICE_TOKEN": token, "ORCHESTRA_API_BASE_URL": "",
-                        "ORCHESTRA_AGENT_TEST_FIXTURE": "1", "LANGSMITH_TRACING": "false",
+    token = shared_token or secrets.token_hex(32)
+    env = os.environ | {"ORCHESTRA_AI_SERVICE_TOKEN": token, "ORCHESTRA_API_BASE_URL": gateway,
+                        "ORCHESTRA_AGENT_TEST_FIXTURE": "0" if live else "1", "LANGSMITH_TRACING": "false",
                         "LANGCHAIN_TRACING_V2": "false"}
-    process = subprocess.Popen([str(PYTHON), "-m", "uvicorn", "agent_fixture:app", "--app-dir", str(ROOT / "scripts"), "--host", "127.0.0.1",
+    process = subprocess.Popen([str(PYTHON), "-m", "uvicorn", "main:app" if live else "agent_fixture:app", "--app-dir", str(ROOT / "scripts"), "--host", "127.0.0.1",
                                 "--port", str(port), "--log-level", "warning"], cwd=AI, env=env)
     try:
         for _ in range(200):

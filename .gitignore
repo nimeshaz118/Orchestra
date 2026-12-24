@@ -82,3 +82,6 @@ report-task.txt
 *.postman_collection.json
 *.postman_environment.json
 resources.yaml
+
+# Local acceptance reports
+/TestResults/

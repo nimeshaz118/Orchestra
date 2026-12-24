@@ -47,27 +47,22 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 await EmitCancelledBeforeProviderAsync(released, emit, disconnected);
                 return null;
             }
-            using var message = new HttpRequestMessage(HttpMethod.Post, "internal/chat/stream");
-            message.Headers.Authorization = new AuthenticationHeaderValue(
-                "Bearer", config["AiService:ServiceToken"]);
-            message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            var envelope = dispatch.Envelope ?? throw new InvalidOperationException("Missing execution approval.");
+            var token = config["AiService:ServiceToken"] ?? throw new InvalidOperationException("Missing service configuration.");
+            using var message = new HttpRequestMessage(HttpMethod.Post,
+                envelope.Stream ? "internal/chat/stream" : "internal/chat");
+            message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(
+                envelope.Stream ? "text/event-stream" : "application/json"));
             message.Headers.Add("X-Correlation-Id", dispatch.CorrelationId.ToString());
-            message.Content = JsonContent.Create(new
-            {
-                requestId = dispatch.Route?.ExecutionId ?? chat.RequestId,
-                dispatch.UserId,
-                dispatch.ConversationId,
-                message = dispatch.Prompt,
-                recentHistory = dispatch.History,
-                permittedModelCandidates = dispatch.Candidates.Select(candidate =>
-                    new { candidate.ModelId, candidate.ProviderId, candidate.ContextLimit }),
-                routingPolicy = new { allowFallback = false },
-                serviceRestrictions = new { dispatch.DepartmentId, dispatch.MaxInputTokens },
-                dispatch.MaxOutputTokens
-            });
+            message.Headers.Add("X-Execution-Signature", envelope.Signature(token, dispatch.CorrelationId));
+            message.Content = new ByteArrayContent(envelope.Bytes);
+            message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(disconnected);
+            deadline.CancelAfter(TimeSpan.FromSeconds(615));
             submitted = true;
             using var upstream = await client.SendAsync(message,
-                HttpCompletionOption.ResponseHeadersRead, disconnected);
+                HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (!upstream.IsSuccessStatusCode)
             {
                 if (!upstream.Headers.TryGetValues("X-Orchestra-Provider-Started", out var startedValues) ||
@@ -75,8 +70,9 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                     throw new InvalidOperationException("The private service rejected the request.");
 
                 if (upstream.Headers.TryGetValues("X-Orchestra-Rejection", out var reasons) &&
-                    reasons.SequenceEqual(["PROVIDER_CONFIGURATION"]))
-                    return await RejectAsync(chat.RequestId, dispatch, "PROVIDER_CONFIGURATION", emit, disconnected);
+                    reasons.ToArray() is [var rejection] && rejection is
+                        "PROVIDER_CONFIGURATION" or "RATE_LIMIT" or "AUTH_REJECTED" or "MODEL_UNAVAILABLE" or "CONNECT_FAILED")
+                    return await RejectAsync(chat.RequestId, dispatch, rejection, emit, disconnected);
                 var code = upstream.StatusCode == HttpStatusCode.UnprocessableEntity
                     ? "NO_ELIGIBLE_MODEL" : "AI_SERVICE_UNAVAILABLE";
                 var outcome = await credits.FailBeforeProviderAsync(chat.RequestId, code, CancellationToken.None);
@@ -93,9 +89,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                     }, disconnected);
                 return null;
             }
-            await using var stream = await upstream.Content.ReadAsStreamAsync(disconnected);
-            using var reader = new StreamReader(stream);
-            string? eventName = null;
+            int? latency = null;
             var terminal = false;
             var providerFailed = false;
             var cancelledByProvider = false;
@@ -108,16 +102,11 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 await emit("model", new { modelId = selected.ModelId, displayName = selected.DisplayName }, disconnected);
                 modelPublished = true;
             }
-            while (await reader.ReadLineAsync(disconnected) is { } line)
+            await foreach (var (eventName, data) in ChatEvents.ReadAsync(upstream.Content, envelope,
+                dispatch.Route!.ExecutionId, deadline.Token))
             {
-                if (line.StartsWith("event: ", StringComparison.Ordinal))
-                {
-                    eventName = line[7..];
-                    continue;
-                }
-                if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
-                using var json = JsonDocument.Parse(line[6..]);
-                var data = json.RootElement;
+                if (data.TryGetProperty("providerLatencyMs", out var elapsed) && elapsed.ValueKind == JsonValueKind.Number)
+                    latency = Math.Clamp(elapsed.GetInt32(), 0, 615_000);
                 switch (eventName)
                 {
                     case "model":
@@ -177,21 +166,27 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                         providerFailed = true;
                         terminal = true;
                         break;
+                    default:
+                        throw new InvalidOperationException("Unexpected private event.");
                 }
                 if (terminal) break;
             }
             if (cancelledByProvider && providerNeverStarted)
             {
+                if (answer.Length > 0 || input.HasValue)
+                    throw new InvalidOperationException("Conflicting cancellation evidence.");
                 var released = await credits.CancelBeforeProviderAsync(chat.RequestId,
                     confirmedNoProvider: true, ct: CancellationToken.None);
                 await EmitCancelledBeforeProviderAsync(released, emit, disconnected);
                 return null;
             }
-            if (!terminal || selected is null || input is null || output is null || input < 0 || output < 0)
+            if (!terminal || selected is null || input is null || output is null || input < 0 || output < 0 ||
+                input > dispatch.MaxInputTokens || output > dispatch.MaxOutputTokens)
                 throw new InvalidOperationException("Provider usage is unknown.");
-            await PublishModelAsync();
             var settled = await credits.SettleAsync(chat.RequestId, input.Value,
-                output.Value, answer.ToString(), cancelledByProvider, providerFailed, CancellationToken.None);
+                output.Value, answer.ToString(), cancelledByProvider, providerFailed, CancellationToken.None, latency);
+            await PublishModelAsync();
+            await emit("usage", new { inputTokens = input, outputTokens = output }, disconnected);
             if (settled.EmptyResponse)
             {
                 logger.LogWarning("Model returned no answer for chat request {RequestId}", chat.RequestId);
@@ -209,7 +204,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             {
                 await emit("error", new
                 {
-                    code = "PROVIDER_STREAM_FAILED",
+                    assistantMessageId = settled.MessageId, code = "PROVIDER_STREAM_FAILED",
                     message = "The model stopped before completing the answer.",
                     partialOutputSaved = settled.MessageId is not null,
                     usage = new { inputTokens = input, outputTokens = output },
@@ -238,7 +233,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
                 await credits.CancelBeforeProviderAsync(chat.RequestId, confirmedNoProvider: true, CancellationToken.None);
                 return null;
             }
-            logger.LogWarning(error, "Chat request {RequestId} needs reconciliation", chat.RequestId);
+            logger.LogWarning("Chat request {RequestId} interrupted ({Category})", chat.RequestId, error.GetType().Name);
             bool saved;
             try
             {
@@ -329,6 +324,7 @@ public sealed class ChatExecutionService(ChatCredits credits, ChatRequestStateSe
             return;
         }
         await emit("token", new { text = saved.AssistantText }, ct);
+        await emit("usage", new { inputTokens = saved.InputTokens, outputTokens = saved.OutputTokens }, ct);
         await emit("completed", new
         {
             assistantMessageId = saved.AssistantMessageId,

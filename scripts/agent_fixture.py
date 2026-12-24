@@ -5,6 +5,7 @@ import os
 from email.message import Message
 from unittest.mock import MagicMock
 from uuid import UUID
+from threading import Event
 
 import main
 import provider_models
@@ -32,6 +33,7 @@ def catalog(body, token, correlation_id):
 class TestTransport:
     def __init__(self, host, port, timeout):
         self.host = host
+        self.stop = Event()
 
     def request(self, method, path, body, headers):
         assert method == "POST" and path == "/v1/chat/completions"
@@ -46,7 +48,8 @@ class TestTransport:
             assert set(request) == {"message", "recentHistory"} and len(request["recentHistory"]) <= 2
             if request["message"] == "Follow up":
                 assert request["recentHistory"] == HISTORY[-2:]
-            action = dict(tool="rank_models", taskCategory="CODING", complexity="high",
+            category = "GENERAL_PURPOSE" if request["message"].startswith("Summarize") else "CODING"
+            action = dict(tool="rank_models", taskCategory=category, complexity="high",
                           retryable="no retry" not in request["message"], needsClarification=False)
             response.read.return_value = json.dumps({"choices": [
                 {"finish_reason": "stop", "message": {"content": json.dumps(action)}}]}).encode()
@@ -55,6 +58,9 @@ class TestTransport:
             messages = self.payload["messages"]
             assert messages[-1]["role"] == "user"
             prompt = messages[-1]["content"]
+            if os.getenv("ORCHESTRA_API_BASE_URL"):
+                assert self.payload["model"] in ("a", "b", "Model 1002")
+                return self.integrated(response, prompt)
             history = HISTORY if prompt == "Follow up" else []
             assert messages == [*history, {"role": "user", "content": prompt}]
             if "partial" in prompt:
@@ -77,16 +83,46 @@ class TestTransport:
             response.readline.side_effect = io.BytesIO(data).readline
         return response
 
+    def integrated(self, response, prompt):
+        # In this mode the gateway supplies the real catalog through one-use redemption.
+        if prompt == "Retry this code" and self.payload["model"] == "a":
+            response.status = 429
+            return response
+        usage = {"prompt_tokens": 20, "completion_tokens": 10}
+        if not self.payload["stream"]:
+            response.read.return_value = json.dumps({"choices": [
+                {"finish_reason": "stop", "message": {"content": "Answer"}}], "usage": usage}).encode()
+            return response
+        response.headers = Message()
+        response.headers["Content-Type"] = "text/event-stream"
+        lines = [b'data: {"choices":[{"delta":{"content":"Answer"}}]}\n', b'\n']
+        if prompt != "Unknown cost":
+            lines += [b'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}\n', b'\n']
+        if prompt not in ("Known partial", "Unknown cost", "Cancel in progress"):
+            lines += [b'data: [DONE]\n', b'\n']
+
+        def read(_):
+            if lines:
+                return lines.pop(0)
+            if prompt == "Cancel in progress":
+                self.stop.wait(8)
+                raise OSError
+            return b""
+
+        response.readline.side_effect = read
+        return response
+
     def close(self):
         pass
 
     def interrupt(self):
-        pass
+        self.stop.set()
 
 
 # This module is loaded only in the isolated child process. No outbound provider sockets.
 provider_models.PublicHTTPSConnection = TestTransport
-main.load_chat_models = catalog
+if not os.getenv("ORCHESTRA_API_BASE_URL"):
+    main.load_chat_models = catalog
 main.provider_key = lambda reference: "offline-test-only"
 os.environ["ORCHESTRA_NEMOTRON_ENABLED"] = "true"
 app = main.app

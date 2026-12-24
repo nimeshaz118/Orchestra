@@ -16,7 +16,10 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
         await (from request in db.AiRequests.AsNoTracking()
                join conversation in db.Conversations.AsNoTracking()
                    on request.ConversationId equals conversation.ConversationId
-               where conversation.UserId == userId && request.RequestId == requestId
+               join owner in db.AppUsers.AsNoTracking() on conversation.UserId equals owner.UserId
+               where conversation.UserId == userId && conversation.DeletedAt == null &&
+                   owner.DeletedAt == null && owner.Status == "ACTIVE" && owner.DepartmentId == conversation.DepartmentId &&
+                   request.RequestId == requestId
                select request).SingleOrDefaultAsync(ct)
         ?? throw new ApiException(404, "AI_REQUEST_NOT_FOUND", "AI request not found.");
 
@@ -92,11 +95,6 @@ public sealed class AiRequestsService(OrchestraDbContext db, ChatCredits credits
                 .FirstOrDefaultAsync(ct) ?? requestId;
             var internalResult = await SendCancellationAsync(
                 $"internal/requests/{executionId}/cancel", request.CorrelationId, token, timeout.Token);
-            // Existing in-flight legacy generations use a separate Python registry.
-            if (internalResult.State == "not_found")
-                internalResult = await SendCancellationAsync(
-                    $"internal/v1/requests/{requestId}/cancel", request.CorrelationId, token, timeout.Token);
-
             // Only the definitive 'provider never started' response can release
             // a reservation immediately. The running stream handles known usage.
             if (internalResult is { State: "cancelled", ProviderStarted: false })

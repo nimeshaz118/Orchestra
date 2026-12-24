@@ -214,6 +214,13 @@ builder.Services.AddHealthChecks()
         tags: readinessTags);
 
 var app = builder.Build();
+if (args is ["--recover-abandoned-chat"])
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    var credits = scope.ServiceProvider.GetRequiredService<ChatCredits>();
+    await credits.RecoverAbandonedAsync(CancellationToken.None);
+    return;
+}
 app.UseExceptionHandler(handler => handler.Run(async context =>
 {
     var exception = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;
@@ -306,3 +313,6 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
 });
 
 await app.RunAsync();
+
+// Entry point for the PostgreSQL and Kestrel integration host.
+public partial class Program { }

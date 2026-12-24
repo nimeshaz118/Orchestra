@@ -16,6 +16,7 @@ from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from chat import ApprovedChat, approved_chat
 from planning import PlanRequest, plan
 from orchestrator import agent_plan, IntentUnavailable
 
@@ -23,7 +24,6 @@ from chat_orchestration import (
     CancelChatRequest,
     CancelChatResponse,
     ChatCatalogModel,
-    ChatRequest,
     ChatResponse,
     ChatStreamResponse,
     Generation,
@@ -120,18 +120,15 @@ async def plan_chat(request: Request, token: ServiceToken, correlation_id: Corre
                              "X-Plan-Signature": plan_signature(token, "decision", correlation_id, data)})
 
 
-def load_chat_models(body: ChatRequest, token: str, correlation_id: str) -> list[ChatCatalogModel]:
-    lookup = {"modelIds": [str(candidate.model_id) for candidate in body.candidates]}
-    if body.service_restrictions.department_id is not None:
-        lookup["departmentId"] = str(body.service_restrictions.department_id)
-    raw = request_catalog(token, "/internal/v1/chat/models", correlation_id=correlation_id,
-                          body=lookup)
+def load_chat_models(body: ApprovedChat, token: str, correlation_id: str) -> list[ChatCatalogModel]:
+    # The catalog is returned only when the same committed grant is claimed atomically.
+    raw = request_catalog(token, "/internal/v1/chat/claim", correlation_id=correlation_id, body=body.claim())
     if raw is None:
         raise ValueError("The chat catalog could not be loaded.")
     return CHAT_MODELS.validate_json(raw)
 
 
-async def prepare_chat(body: ChatRequest, token: str, correlation_id: str) -> tuple[Generation, SelectedChat | None]:
+async def prepare_chat(body: ApprovedChat, token: str, correlation_id: str) -> tuple[Generation, SelectedChat | None]:
     if not body.candidates:
         raise HTTPException(422, "At least one permitted chat model is required.")
     generation = generations.start(body.request_id)
@@ -140,13 +137,15 @@ async def prepare_chat(body: ChatRequest, token: str, correlation_id: str) -> tu
             return generation, None
         try:
             models = await asyncio.wait_for(asyncio.to_thread(load_chat_models, body, token, correlation_id),
-                                            timeout=READINESS_CONNECT_TIMEOUT)
+                                            timeout=6)
         except (OSError, HttpClientError, ValueError):
             if generation.cancel_reason:
                 return generation, None
             raise HTTPException(503, "The chat catalog is temporarily unavailable.") from None
         if generation.cancel_reason:
             return generation, None
+        if body.expires_at <= datetime.now(UTC):
+            raise HTTPException(422, "Expired execution approval.")
         return generation, select_chat(body, models, registered_endpoint)
     except asyncio.CancelledError:
         generation.cancel("client_disconnected")
@@ -157,32 +156,41 @@ async def prepare_chat(body: ChatRequest, token: str, correlation_id: str) -> tu
         raise
 
 
+async def authorize(request: Request, token: str, correlation_id: str, stream: bool):
+    try:
+        body = await approved_chat(request, token, correlation_id, stream)
+        return await prepare_chat(body, token, correlation_id)
+    except HTTPException as error:
+        # An active/duplicate ID may have started elsewhere. Never mark it as a safe release.
+        if error.status_code in (413, 422, 503):
+            error.headers = {**(error.headers or {}), "X-Orchestra-Provider-Started": "false"}
+        raise
+
+
+@app.post("/internal/v1/chat")
 @app.post("/internal/chat")
-async def generate_chat(body: ChatRequest, response: Response, token: ServiceToken,
+async def generate_chat(request: Request, response: Response, token: ServiceToken,
                         correlation_id: CorrelationId) -> ChatResponse:
     response.headers["X-Correlation-Id"] = correlation_id
-    generation, chat = await prepare_chat(body, token, correlation_id)
+    response.headers["Cache-Control"] = "no-store"
+    generation, chat = await authorize(request, token, correlation_id, False)
     try:
         return await complete_chat(generation, chat, response)
     finally:
         generations.finish(generation)
 
 
+@app.post("/internal/v1/chat/stream", response_class=ChatStreamResponse)
 @app.post("/internal/chat/stream", response_class=ChatStreamResponse)
-async def generate_chat_stream(body: ChatRequest, token: ServiceToken,
+async def generate_chat_stream(request: Request, token: ServiceToken,
                                correlation_id: CorrelationId) -> ChatStreamResponse:
-    try:
-        generation, chat = await prepare_chat(body, token, correlation_id)
-    except HTTPException as error:
-        if error.status_code in (422, 503):
-            # A selection or catalog failure occurs before any provider operation.
-            error.headers = {**(error.headers or {}), "X-Orchestra-Provider-Started": "false"}
-        raise
+    generation, chat = await authorize(request, token, correlation_id, True)
     return ChatStreamResponse(generations, generation, chat, media_type="text/event-stream",
                               headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
                                        "X-Correlation-Id": correlation_id})
 
 
+@app.post("/internal/v1/requests/{requestId}/cancel", dependencies=[Depends(require_service_token)])
 @app.post("/internal/requests/{requestId}/cancel", dependencies=[Depends(require_service_token)])
 async def cancel_chat(requestId: UUID, body: CancelChatRequest, response: Response,
                       correlation_id: CorrelationId) -> CancelChatResponse:
@@ -198,6 +206,12 @@ def liveness() -> dict[str, str]:
 @app.get("/health/ready", responses={503: {"model": ReadinessResponse}})
 async def readiness(response: Response, token: Annotated[str, Depends(require_service_token)]) -> ReadinessResponse:
     response.headers["Cache-Control"] = "no-store"
+    if os.environ.get("ORCHESTRA_NEMOTRON_ENABLED", "").lower() == "true":
+        try:
+            provider_key("NVIDIA_API_KEY")
+        except HTTPException:
+            response.status_code = 503
+            return ReadinessResponse(status="unready", eligible_provider_count=0)
     try:
         providers = await asyncio.wait_for(asyncio.to_thread(load_readiness_providers, token),
                                            timeout=READINESS_CONNECT_TIMEOUT)
@@ -233,7 +247,8 @@ def request_catalog(token: str, path: str, *, body: dict | None = None,
         return None
 
     connection_type = HTTPSConnection if address.scheme == "https" else HTTPConnection
-    with closing(connection_type(address.hostname, address.port, timeout=READINESS_CONNECT_TIMEOUT)) as connection:
+    timeout = 5 if path == "/internal/v1/chat/claim" else READINESS_CONNECT_TIMEOUT
+    with closing(connection_type(address.hostname, address.port, timeout=timeout)) as connection:
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         if correlation_id is not None:
             headers["X-Correlation-Id"] = correlation_id
@@ -243,6 +258,10 @@ def request_catalog(token: str, path: str, *, body: dict | None = None,
             headers["Content-Type"] = "application/json"
             connection.request("POST", path, body=json.dumps(body), headers=headers)
         with connection.getresponse() as response:
+            if path == "/internal/v1/chat/claim" and response.status == 409:
+                raise HTTPException(409, "Execution already claimed.")
+            if path == "/internal/v1/chat/claim" and response.status in (403, 404, 422):
+                raise HTTPException(422, "The gateway denied execution.")
             if response.status != 200:
                 return None
             raw = response.read(MAX_RESPONSE_BYTES + 1)
@@ -322,28 +341,3 @@ def provider_key(reference: str) -> str:
     if not token or not token.isascii() or any(character.isspace() for character in token):
         raise HTTPException(422, "The configured provider credential is unavailable.")
     return token
-
-# Internal chat endpoints. The public API, database, and credits remain owned by .NET.
-from chat import PrivateChatRequest, cancel_generation, nonstream_chat, stream_chat as legacy_stream_chat
-
-
-@app.post("/internal/v1/chat", dependencies=[Depends(require_service_token)])
-def private_chat(request: PrivateChatRequest) -> dict:
-    return nonstream_chat(request)
-
-
-@app.post("/internal/v1/chat/stream", dependencies=[Depends(require_service_token)])
-def private_chat_stream(request: PrivateChatRequest):
-    return legacy_stream_chat(request)
-
-
-class PrivateCancelRequest(BaseModel):
-    reason: Literal["user_cancelled", "client_disconnected", "timeout", "administrative"]
-
-
-@app.post("/internal/v1/requests/{request_id}/cancel", dependencies=[Depends(require_service_token)])
-def private_cancel(request_id: UUID, request: PrivateCancelRequest,
-                   x_correlation_id: Annotated[UUID, Header(alias="X-Correlation-Id")]) -> dict:
-    # The correlation ID and reason are part of the trusted internal contract.
-    _ = request.reason, x_correlation_id
-    return cancel_generation(str(request_id))

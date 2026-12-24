@@ -56,7 +56,13 @@ public sealed class ConversationsController(ConversationsService conversations,
     public async Task SendMessage(Guid conversationId, [FromBody] SendMessageRequest request,
         [FromHeader(Name = "Idempotency-Key")] string? key, CancellationToken ct)
     {
-        var prepared = await preparation.PrepareAsync(UserId(), conversationId, request.Content, key, ct);
+        var json = Request.GetTypedHeaders().Accept?.Any(x => x.MediaType == "application/json" && x.Quality != 0) == true;
+        var prepared = await preparation.PrepareAsync(UserId(), conversationId, request.Content, key, ct, stream: !json);
+        if (json)
+        {
+            await chat.JsonAsync(prepared, Response, HttpContext.RequestAborted);
+            return;
+        }
         await chat.StreamAsync(prepared, Response, HttpContext.RequestAborted);
     }
 }

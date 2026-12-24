@@ -12,10 +12,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from chat_orchestration import ChatCatalogModel, ChatRequest, ChatStreamResponse, Generations, select_chat, stream_chat
+from test_chat import envelope, send
 from main import app, load_chat_models, registered_endpoint
 
 
-HEADERS = {"Authorization": "Bearer svc-token", "X-Correlation-Id": "chat-test"}
+HEADERS = {"Authorization": "Bearer svc-token", "X-Correlation-Id": str(uuid4())}
 
 
 class PrivateChatTests(unittest.TestCase):
@@ -49,7 +50,7 @@ class PrivateChatTests(unittest.TestCase):
         self.provider_reply.headers["Content-Type"] = "text/event-stream"
 
     def chat(self, path="/internal/chat", *, headers=HEADERS):
-        return self.client.post(path, json=self.body, headers=headers)
+        return send(self.client, path, envelope(self.body, path.endswith("/stream"), headers["X-Correlation-Id"]), headers)
 
     def cancel(self, request_id=None):
         return self.client.post(f"/internal/requests/{request_id or self.request_id}/cancel",
@@ -65,7 +66,7 @@ class PrivateChatTests(unittest.TestCase):
             ("/internal/chat", self.body), ("/internal/chat/stream", self.body),
             (f"/internal/requests/{self.request_id}/cancel", {"reason": "administrative"}),
         ):
-            unauthenticated = self.client.post(path, json=payload, headers={"X-Correlation-Id": "chat-test"})
+            unauthenticated = self.client.post(path, json=payload, headers={"X-Correlation-Id": str(uuid4())})
             self.assertEqual(unauthenticated.status_code, 401)
             invalid = self.client.post(path, json=payload, headers=HEADERS | {"Authorization": "Bearer invalid"})
             self.assertEqual(invalid.status_code, 401)
@@ -85,7 +86,7 @@ class PrivateChatTests(unittest.TestCase):
         result = response.json()
         self.assertGreaterEqual(result.pop("providerLatencyMs"), 0)
         self.assertEqual(result, {
-            "requestId": self.request_id, "answer": "Next step.",
+            "requestId": self.request_id, "answer": "Next step.", "providerStarted": True,
             "selectedModelId": self.model, "selectedProviderId": self.provider,
             "usage": {"inputTokens": 7, "outputTokens": 3, "providerUsageId": "response-1"},
             "completionStatus": "completed", "safeErrorCategory": None,
@@ -113,9 +114,12 @@ class PrivateChatTests(unittest.TestCase):
             response = self.chat()
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["completionStatus"], "outcome_uncertain")
-            bridge.return_value.request.assert_called_once_with(
-                "POST", "/internal/v1/chat/models", body=json.dumps({"modelIds": [self.model]}),
-                headers={"Accept": "application/json", "Content-Type": "application/json", **HEADERS})
+            bridge.return_value.request.assert_called_once()
+            self.assertEqual(bridge.return_value.request.call_args.args, ("POST", "/internal/v1/chat/claim"))
+            payload = json.loads(bridge.return_value.request.call_args.kwargs["body"])
+            self.assertEqual(set(payload), {"requestId", "executionId", "attemptId", "digest"})
+            self.assertEqual(payload["executionId"], self.request_id)
+            self.assertEqual(len(payload["digest"]), 64)
 
     def test_chat_filters_mismatched_provider_and_preserves_uncertain_timeout(self):
         allowed_provider = self.body["permittedModelCandidates"][0]["providerId"]
@@ -153,7 +157,7 @@ class PrivateChatTests(unittest.TestCase):
         ):
             with self.subTest(provider=host), patch.dict(os.environ, {reference: "mock-provider-key"}):
                 model, provider = str(uuid4()), str(uuid4())
-                self.body["permittedModelCandidates"] = [{"modelId": model, "providerId": provider}]
+                self.body["permittedModelCandidates"] = [{"modelId": model, "providerId": provider, "contextLimit": 4096}]
                 self.catalog.return_value = [ChatCatalogModel.model_validate(self.catalog_payload | {
                     "baseUrl": f"https://{host}/v1", "credentialReference": reference,
                     "modelId": model, "providerId": provider,
@@ -215,6 +219,8 @@ class PrivateChatTests(unittest.TestCase):
                        b"data: [DONE]\n", b"\n")
         response = self.chat("/internal/chat/stream")
         self.assertIn('"status":"outcome_uncertain"', response.text)
+        self.assertIn("event: error", response.text)
+        self.assertNotIn("event: completed", response.text)
         self.assertIn('"providerResponseId":"partial-usage"', response.text)
         self.assertIn('"finishReason":"length"', response.text)
         self.assertNotIn("event: usage", response.text)
@@ -237,21 +243,11 @@ class PrivateChatTests(unittest.TestCase):
         self.assertEqual(registry.active, {})
         self.assertEqual(registry.cancel(request.request_id, "user_cancelled").state, "cancelled")
 
-    def test_stream_uses_backup_when_primary_credential_is_unavailable(self):
-        backup = str(uuid4())
-        self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
-        self.catalog.return_value = [
-            ChatCatalogModel.model_validate(self.catalog_payload | {"credentialReference": "MISSING_TEST_API_KEY"}),
-            ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup, "providerModelKey": "backup"}),
-        ]
-        self.set_lines({"choices": [{"delta": {"content": "From backup"}}]}, b"\n",
-                       {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}, b"\n",
-                       b"data: [DONE]\n", b"\n")
-        response = self.chat("/internal/chat/stream")
-        self.assertEqual(response.status_code, 200)
-        self.assertIn(f'"modelId":"{backup}"', response.text)
-        self.assertEqual(json.loads(self.connection.return_value.request.call_args.args[2])["model"], "backup")
-        self.connection.assert_called_once()
+    def test_python_cannot_switch_without_another_approval(self):
+        self.body["permittedModelCandidates"].append({"modelId": str(uuid4()), "providerId": self.provider})
+        self.assertEqual(self.chat("/internal/chat/stream").status_code, 422)
+        self.catalog.assert_not_called()
+        self.connection.assert_not_called()
 
     def test_rejected_models_confirm_no_provider_started(self):
         self.catalog.return_value = []
@@ -259,6 +255,42 @@ class PrivateChatTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.headers["X-Orchestra-Provider-Started"], "false")
         self.connection.assert_not_called()
+
+    def test_nonstream_pre_generation_rate_limit_is_safe_and_terminal(self):
+        self.provider_reply.status = 429
+        result = self.chat()
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.headers["X-Orchestra-Provider-Started"], "false")
+        self.assertEqual(result.headers["X-Orchestra-Rejection"], "RATE_LIMIT")
+        self.assertEqual(self.chat().status_code, 409)
+        self.connection.assert_called_once()
+
+    def test_truncated_provider_data_never_becomes_completion(self):
+        self.set_lines(b'data: {"sensitive":"raw-secret",broken}\n', b'\n')
+        response = self.chat("/internal/chat/stream")
+        self.assertEqual(response.text.count("event: error"), 1)
+        self.assertNotIn("raw-secret", response.text)
+        self.assertNotIn("event: completed", response.text)
+        self.assertNotIn("event: rejected", response.text)
+        self.assertEqual(self.cancel().json()["state"], "completed")
+
+    def test_usage_preserved_on_cancel_after_last_tokens(self):
+        self.set_lines({"choices": [{"delta": {"content": "A"}}]}, b"\n",
+                       {"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 1}}, b"\n")
+        lines = self.provider_reply.readline.side_effect
+
+        def read_line(_):
+            line = next(lines, None)
+            if line is not None:
+                return line
+            self.cancel()
+            raise OSError
+
+        self.provider_reply.readline.side_effect = read_line
+        response = self.chat("/internal/chat/stream")
+        self.assertIn('"inputTokens":4,"outputTokens":1', response.text)
+        self.assertEqual(response.text.count("event: cancelled"), 1)
+        self.assertNotIn("event: completed", response.text)
 
     def test_cancel_before_registration_prevents_a_provider_request(self):
         self.assertEqual(self.cancel().json()["state"], "not_found")
@@ -270,9 +302,6 @@ class PrivateChatTests(unittest.TestCase):
         self.connection.assert_not_called()
 
     def test_partial_stream_failure_preserves_output_without_using_backup(self):
-        backup = str(uuid4())
-        self.body["permittedModelCandidates"].append({"modelId": backup, "providerId": self.provider})
-        self.catalog.return_value.append(ChatCatalogModel.model_validate(self.catalog_payload | {"modelId": backup}))
         self.set_lines({"choices": [{"delta": {"content": "Partial"}}]}, b"\n", b"")
         response = self.chat("/internal/chat/stream")
         error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])

@@ -1062,7 +1062,7 @@ public sealed class PostgresAuthFlowTests
             return Task.CompletedTask;
         }
         await execution.StreamAsync(prepared, Capture, default);
-        Assert.Equal(new[] { "request", "model", "token", "completed" }, events.Select(x => x.Name));
+        Assert.Equal(new[] { "request", "model", "token", "usage", "completed" }, events.Select(x => x.Name));
         Assert.Equal("Backup", events[1].Data.GetProperty("displayName").GetString());
         var sent = Assert.Single(handler.Requests);
         Assert.Equal("Hello", sent.GetProperty("message").GetString());
@@ -1213,7 +1213,7 @@ public sealed class PostgresAuthFlowTests
         }
     }
 
-    private sealed class PostgresHost(string connection) : WebApplicationFactory<Program>
+    internal sealed class PostgresHost(string connection) : WebApplicationFactory<Program>
     {
         public FakeEmailSender Email { get; } = new();
 

@@ -1,5 +1,7 @@
 # Orchestra chat routing from prompt to payment
 
+See [the Week 2 runbook](week2.md) for the execution contract, live checks and recovery.
+
 The application uses a single Nemotron agent to understand a message. A local tool ranks the permitted chat models. The .NET gateway authorizes one answer at a time. If the first model declines a repeatable request before generating anything, Orchestra can try the next eligible model without asking Nemotron again.
 
 ## Run the short demo
@@ -47,7 +49,7 @@ flowchart TD
 4. **Classify once.** The LangGraph agent sends its routing instructions and a JSON object containing the current message and at most the last **two permitted messages** to [NVIDIA Nemotron](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b/apireference). A user message followed by an assistant reply counts as two entries. The classifier gets no additional user IDs, balance, prices, catalog or policy fields. Any personal information the user typed in those messages is still visible to NVIDIA.
 5. **Validate one action.** The agent accepts one structured JSON instruction through a strict Pydantic schema. The only tool it can request is `rank_models`. The agent invokes the LangChain tool locally. The application drops provider reasoning and never treats it as a user answer. The classifier has a 20-second deadline and the gateway allows 25 seconds for the private plan call.
 6. **Rank and authorize.** The tool uses the entire trusted snapshot locally. It returns a ranked list, exclusion reasons and an ordered list of eligible backups. .NET verifies the signed response, checks candidate identities, priority and order, recomputes each estimate and checks the policy version again under short locks. Changed state can stop dispatch.
-7. **Reserve and answer.** .NET records one public request, the user's message, a routing attempt and the top choice's reservation in PostgreSQL. After commit it sends exactly that approved model to `POST /internal/chat/stream`. Python checks the catalog binding with .NET, resolves the credential reference locally, and passes the original prompt, permitted history and output limit to the provider adapter. The answering model receives the conversation rather than the classifier's JSON.
+7. **Reserve and answer.** .NET records one public request, the user's message, a routing attempt and the top choice's reservation in PostgreSQL. After commit it sends exactly that approved model to `POST /internal/chat/stream`. Python redeems the signed one-use approval with .NET, resolves the credential reference locally, and passes the original prompt, permitted history and output limit to the provider adapter. The answering model receives the conversation rather than the classifier's JSON.
 8. **Finish or switch.** One public stream carries the request ID, answering model, text and terminal event. A rejected candidate produces no misleading public model event. After a safe rejection .NET evaluates the signed backups in order. The same prompt and history must still be permitted. Every replacement receives a new private execution ID and reservation ID. Cancellation follows the current attempt.
 9. **Settle.** The gateway uses reported token usage and the answering attempt's frozen prices. It records the response and consumption once and releases the unused reservation. For unknown usage it keeps the reservation for reconciliation and preserves available partial text. Reusing the completed request's idempotency key replays the saved result.
 
@@ -99,7 +101,7 @@ Before each replacement the gateway locks the request and account, releases the 
 
 ## Enable live routing on your laptop
 
-Start with [the application setup](development-setup.md) and the [local conversation API](conversations-local.md). Use the existing PostgreSQL migrations through `014_planned_attempt.sql`. This feature adds no new migration.
+Start with [the application setup](development-setup.md) and the [local conversation API](conversations-local.md). Use the existing PostgreSQL migrations through [015_chat_execution.sql](../infrastructure/database/migrations/015_chat_execution.sql).
 
 ### 1. Configure both services
 
@@ -170,7 +172,7 @@ For a coding example, set the model's coding capability to true and enable a `CO
 
 ### 4. Send a real chat
 
-Sign in and create a conversation. In the chat UI, ask “Write a Python function to find duplicate invoice IDs.” Then send “Can you make it faster?” as a second message. Each new message may consume classifier quota and answer credits. For a direct API test use the [message endpoint example](conversations-local.md#test). Expect a single request ID, a model event for the answering model, token events and a terminal event. Use the isolated fixture to demonstrate outages safely.
+Sign in and create a conversation. In the chat UI, ask “Write a Python function to find duplicate invoice IDs.” Then send “Can you make it faster?” as a second message. Each new message may consume classifier quota and answer credits. For a direct API test use the [message endpoint example](conversations-local.md#test). Expect a single request ID, a model event for the answering model, token events, verified usage and a terminal event. Use the isolated fixture to demonstrate outages safely.
 
 ## What to show at scrum
 

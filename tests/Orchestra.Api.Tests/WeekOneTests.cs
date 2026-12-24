@@ -57,7 +57,7 @@ public sealed partial class WeekOneTests(ITestOutputHelper output)
             INSERT INTO ai_orchestration.credit_account(scope_type, department_id, available_credits)
                 VALUES ('DEPARTMENT', {a.Department}, 2), ('DEPARTMENT', {b.Department}, 2);
             INSERT INTO ai_orchestration.ai_provider(provider_id, provider_name, base_url)
-                VALUES ({provider}, 'Fixture', 'https://fixture.invalid');
+                VALUES ({provider}, 'Fixture', 'https://fixture.invalid/v1');
             CALL ai_orchestration.api_record_provider_health_check({provider}, now(), true, 100::bigint, NULL);
             INSERT INTO ai_orchestration.ai_model(model_id, provider_id, provider_model_key, display_name,
                 context_window_tokens, quality_tier, capabilities)
